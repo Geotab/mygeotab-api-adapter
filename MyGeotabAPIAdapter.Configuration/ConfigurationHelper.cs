@@ -123,6 +123,48 @@ namespace MyGeotabAPIAdapter.Configuration
         }
 
         /// <inheritdoc/>
+        public int GetConfigKeyValueIntClampedToRange(string keyString, string sectionString = "", bool isMasked = false, int minimumAllowedValue = int.MinValue, int maximumAllowedValue = int.MaxValue)
+        {
+            // Throw an ArgumentException if the supplied minimumAllowedValue is greater than the supplied maximumAllowedValue.
+            if (minimumAllowedValue > maximumAllowedValue)
+            {
+                string errorMessage = $"The value of '{minimumAllowedValue}' provided for the 'minimumAllowedValue' parameter is greater than the value of '{maximumAllowedValue}' provided for the 'maximumAllowedValue' parameter.";
+                logger.Error(errorMessage);
+                throw new ArgumentException(errorMessage);
+            }
+
+            string valueString = GetConfigKeyValueString(keyString, sectionString, false);
+
+            if (int.TryParse(valueString, out int output))
+            {
+                // If the value of the subject ConfigItem falls outside the allowed range, use the nearest bound instead and log a warning message.
+                if (output < minimumAllowedValue || output > maximumAllowedValue)
+                {
+                    int nearestAllowedValue = output < minimumAllowedValue ? minimumAllowedValue : maximumAllowedValue;
+                    string errorMessage = $"The value of '{output}' provided for the '{keyString}' configuration item is not between the minimum allowed value of '{minimumAllowedValue}' and the maximum allowed value of '{maximumAllowedValue}'. {keyString} will be set to '{nearestAllowedValue}', the nearest allowed value.";
+                    output = nearestAllowedValue;
+                    logger.Warn(errorMessage);
+                }
+                // Log the ConfigItem value.
+                if (isMasked == true)
+                {
+                    logger.Info($">{keyString}: {MaskString}");
+                }
+                else
+                {
+                    logger.Info($">{keyString}: {output}");
+                }
+            }
+            else
+            {
+                string errorMessage = $"The value of '{valueString}' provided for the '{keyString}' configuration item is not valid.";
+                logger.Error(errorMessage);
+                throw new Exception(errorMessage);
+            }
+            return output;
+        }
+
+        /// <inheritdoc/>
         public string GetConfigKeyValueString(string keyString, string sectionString = "", bool isLogged = true, bool isMasked = false)
         {
             string output;

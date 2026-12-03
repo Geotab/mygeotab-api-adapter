@@ -40,7 +40,7 @@ namespace MyGeotabAPIAdapter.Tests
             _mockApi.Setup(api => api.CallAsync<IList<Device>>("Get", typeof(Device), It.IsAny<object>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((IList<Device>)null);
 
-            var exception = await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.GetAsync<Device>());
+            var exception = await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.GetAsync<Device>(cancellationToken: TestContext.Current.CancellationToken));
             Assert.Contains("failed to return a result", exception.Message);
         }
 
@@ -50,7 +50,7 @@ namespace MyGeotabAPIAdapter.Tests
             _mockApi.Setup(api => api.CallAsync<FeedResult<StatusData>>("GetFeed", typeof(StatusData), It.IsAny<object>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((FeedResult<StatusData>)null);
 
-            await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.GetFeedAsync<StatusData>(fromDate: DateTime.UtcNow));
+            await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.GetFeedAsync<StatusData>(fromDate: DateTime.UtcNow, cancellationToken: TestContext.Current.CancellationToken));
         }
 
         [Fact]
@@ -59,7 +59,7 @@ namespace MyGeotabAPIAdapter.Tests
             _mockApi.Setup(api => api.CallAsync<FeedResult<StatusData>>("GetFeed", typeof(StatusData), It.IsAny<object>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((FeedResult<StatusData>)null);
 
-            var exception = await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.GetFeedAsync<StatusData>(fromVersion: 12345L));
+            var exception = await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.GetFeedAsync<StatusData>(fromVersion: 12345L, cancellationToken: TestContext.Current.CancellationToken));
             Assert.Contains("GetFeedAsync<T>(fromVersion...) method failed to return a result for entity type 'StatusData'", exception.Message);
         }
 
@@ -69,7 +69,7 @@ namespace MyGeotabAPIAdapter.Tests
             _mockApi.Setup(api => api.CallAsync<VersionInformation>("GetVersionInformation", It.IsAny<object>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((VersionInformation)null);
 
-            await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.GetVersionInformationAsync());
+            await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.GetVersionInformationAsync(cancellationToken: TestContext.Current.CancellationToken));
         }
 
         [Fact]
@@ -78,7 +78,7 @@ namespace MyGeotabAPIAdapter.Tests
             _mockApi.Setup(api => api.CallAsync<Id>("Add", typeof(StatusData), It.IsAny<object>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((Id)null);
 
-            await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.AddAsync(new StatusData()));
+            await Assert.ThrowsAsync<MyGeotabConnectionException>(() => _helper.AddAsync(new StatusData(), cancellationToken: TestContext.Current.CancellationToken));
         }
 
         [Fact]
@@ -88,7 +88,7 @@ namespace MyGeotabAPIAdapter.Tests
             _mockApi.Setup(api => api.CallAsync<IList<Device>>("Get", typeof(Device), It.IsAny<object>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(devices);
 
-            var result = await _helper.GetAsync<Device>();
+            var result = await _helper.GetAsync<Device>(cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.Same(devices, result);
         }
@@ -100,7 +100,7 @@ namespace MyGeotabAPIAdapter.Tests
             _mockApi.Setup(api => api.CallAsync<FeedResult<StatusData>>("GetFeed", typeof(StatusData), It.IsAny<object>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(feedResult);
 
-            var result = await _helper.GetFeedAsync<StatusData>(fromVersion: 12345L);
+            var result = await _helper.GetFeedAsync<StatusData>(fromVersion: 12345L, cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.Same(feedResult, result);
         }

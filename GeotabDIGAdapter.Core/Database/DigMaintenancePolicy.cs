@@ -201,10 +201,16 @@ namespace MyGeotabAPIAdapter.Database
             tableName != null && tableName.StartsWith("Q_", StringComparison.Ordinal) && tableName.Contains("Fail", StringComparison.Ordinal) == false;
 
         /// <summary>
-        /// What Level 2 maintenance does to a PostgreSQL index. The bloat ratio and its threshold are RATIOS.
+        /// What Level 2 maintenance does to a PostgreSQL index. The bloat ratio and its threshold are RATIOS. A rebuild never
+        /// rests on the estimate: a row whose bloat ratio is the view's catalog estimate rather than pgstattuple's measurement
+        /// (<see cref="DbGdavwStatForLevel2DigMaintenance_PG.IndexBloatRatioMeasured"/> false) is left alone.
         /// </summary>
         public static DigLevel2Action DecideLevel2(DbGdavwStatForLevel2DigMaintenance_PG row)
         {
+            if (row.IndexBloatRatioMeasured == false)
+            {
+                return DigLevel2Action.None;
+            }
             if (row.IndexBloatRatio > DigMaintenanceThresholds.PG_ReindexThreshold_BloatRatio
                 && row.IndexSize > DigMaintenanceThresholds.PG_ReindexThreshold_IndexSizeBytes)
             {

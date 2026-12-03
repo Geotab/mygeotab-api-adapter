@@ -132,7 +132,8 @@ CREATE TABLE gda."Q_ProvisionDevices" (
     "RecordLastChangedUtc" timestamp without time zone NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     "ProcessingStatus" smallint NOT NULL DEFAULT 0,
     "ProcessingStartTimeUtc" timestamp without time zone NULL,
-    "RetryCount" smallint NOT NULL DEFAULT 0
+    "RetryCount" smallint NOT NULL DEFAULT 0,
+    "ProvisioningRequestSentUtc" timestamp without time zone NULL
 );
 
 CREATE INDEX "IX_Q_ProvisionDevices_PendingWork"
@@ -168,6 +169,22 @@ ON gda."Q_ProvisionDevices" ("RecordCreationTimeUtc");
 CREATE INDEX "IX_Q_ProvisionDevices_Exhausted"
 ON gda."Q_ProvisionDevices" ("id")
 WHERE "RetryCount" > 0;
+
+-- "ProvisioningRequestSentUtc" (added in 5.3.0.0) marks a record whose provisioning
+-- request may have reached MyAdmin: the adapter sets it, in a write committed on its
+-- own, immediately before each attempt it sends, and clears it when MyAdmin rejects the
+-- attempt before processing it. The claim function never claims a marked row, and
+-- moves one whose mark is stale to Q_ProvisionDevicesFail. The column is the table's
+-- last, as ALTER TABLE ... ADD COLUMN places it on an upgraded database.
+--
+-- The _RequestSent index serves that statement, which runs before EVERY claim and, like
+-- the exhausted-row sweep, finds nothing in the healthy case: unindexed, it would read
+-- the whole queue to conclude so. It holds only marked rows - at most the requests in
+-- flight on a healthy queue. The statement's explicit "ProvisioningRequestSentUtc" IS
+-- NOT NULL is what lets the planner match it.
+CREATE INDEX "IX_Q_ProvisionDevices_RequestSent"
+ON gda."Q_ProvisionDevices" ("id")
+WHERE "ProvisioningRequestSentUtc" IS NOT NULL;
 
 
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
@@ -472,7 +489,10 @@ CREATE TABLE gda."Q_BluetoothRecords" (
     "DateTime" timestamp without time zone NOT NULL,
     "Address" varchar(17) NOT NULL,
     "Data" real NOT NULL,
-    "DataType" smallint NOT NULL,
+    -- This column is 0-255, as tinyint is on SQL Server: the adapter reads it into a byte, and one
+    -- value outside that range, written by the integrator's application, would make the claim read of
+    -- its whole batch fail, which stops the adapter. The integrator's INSERT is refused instead.
+    "DataType" smallint NOT NULL CONSTRAINT "Q_BluetoothRecords_DataType_check" CHECK ("DataType" BETWEEN 0 AND 255),
     "RecordCreationTimeUtc" timestamp without time zone NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     "RecordLastChangedUtc" timestamp without time zone NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     "ProcessingStatus" smallint NOT NULL DEFAULT 0,
@@ -550,7 +570,10 @@ CREATE TABLE gda."Q_DriverChangeRecords" (
     "id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     "ThirdPartyId" varchar(50) NOT NULL,
     "DateTime" timestamp without time zone NOT NULL,
-    "KeyType" smallint NOT NULL,
+    -- This column is 0-255, as tinyint is on SQL Server: the adapter reads it into a byte, and one
+    -- value outside that range, written by the integrator's application, would make the claim read of
+    -- its whole batch fail, which stops the adapter. The integrator's INSERT is refused instead.
+    "KeyType" smallint NOT NULL CONSTRAINT "Q_DriverChangeRecords_KeyType_check" CHECK ("KeyType" BETWEEN 0 AND 255),
     "DriverId" bytea NOT NULL,
     "RecordCreationTimeUtc" timestamp without time zone NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     "RecordLastChangedUtc" timestamp without time zone NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
@@ -784,11 +807,14 @@ CREATE TABLE gda."Q_J1708FaultRecords" (
     "id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     "ThirdPartyId" varchar(50) NOT NULL,
     "DateTime" timestamp without time zone NOT NULL,
-    "MessageId" smallint NOT NULL,
+    -- These three columns are 0-255, as tinyint is on SQL Server: the adapter reads each into a byte, and one
+    -- value outside that range, written by the integrator's application, would make the claim read of
+    -- its whole batch fail, which stops the adapter. The integrator's INSERT is refused instead.
+    "MessageId" smallint NOT NULL CONSTRAINT "Q_J1708FaultRecords_MessageId_check" CHECK ("MessageId" BETWEEN 0 AND 255),
     "ParameterId" smallint NULL,
     "SubsystemId" smallint NULL,
-    "FailureModeIdentifier" smallint NOT NULL,
-    "OccurrenceCount" smallint NOT NULL,
+    "FailureModeIdentifier" smallint NOT NULL CONSTRAINT "Q_J1708FaultRecords_FailureModeIdentifier_check" CHECK ("FailureModeIdentifier" BETWEEN 0 AND 255),
+    "OccurrenceCount" smallint NOT NULL CONSTRAINT "Q_J1708FaultRecords_OccurrenceCount_check" CHECK ("OccurrenceCount" BETWEEN 0 AND 255),
     "FaultStateActive" boolean NOT NULL,
     "RecordCreationTimeUtc" timestamp without time zone NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     "RecordLastChangedUtc" timestamp without time zone NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
@@ -871,9 +897,12 @@ CREATE TABLE gda."Q_J1939FaultRecords" (
     "ThirdPartyId" varchar(50) NOT NULL,
     "DateTime" timestamp without time zone NOT NULL,
     "SuspectParameterNumber" integer NOT NULL,
-    "FailureModeIdentifier" smallint NOT NULL,
-    "OccurrenceCount" smallint NOT NULL,
-    "SourceAddress" smallint NOT NULL,
+    -- These three columns are 0-255, as tinyint is on SQL Server: the adapter reads each into a byte, and one
+    -- value outside that range, written by the integrator's application, would make the claim read of
+    -- its whole batch fail, which stops the adapter. The integrator's INSERT is refused instead.
+    "FailureModeIdentifier" smallint NOT NULL CONSTRAINT "Q_J1939FaultRecords_FailureModeIdentifier_check" CHECK ("FailureModeIdentifier" BETWEEN 0 AND 255),
+    "OccurrenceCount" smallint NOT NULL CONSTRAINT "Q_J1939FaultRecords_OccurrenceCount_check" CHECK ("OccurrenceCount" BETWEEN 0 AND 255),
+    "SourceAddress" smallint NOT NULL CONSTRAINT "Q_J1939FaultRecords_SourceAddress_check" CHECK ("SourceAddress" BETWEEN 0 AND 255),
     "MalfunctionLamp" boolean NULL,
     "RedStopLamp" boolean NULL,
     "AmberWarningLamp" boolean NULL,
@@ -1153,7 +1182,7 @@ ON gda."DIGInvalidRecords" ("RecordCreationTimeUtc");
 -- Single-row table enforced by CHECK constraint.
 CREATE TABLE gda."DIGInvalidRecordsCursor" (
     "id" integer NOT NULL DEFAULT 1 CHECK ("id" = 1) PRIMARY KEY,
-    "NextResultKey" integer NOT NULL DEFAULT 0,
+    "NextResultKey" bigint NOT NULL DEFAULT 0,
     "LastUpdatedUtc" timestamp without time zone NOT NULL DEFAULT (now() AT TIME ZONE 'UTC')
 );
 
@@ -1179,10 +1208,18 @@ VALUES (1, 0, (now() AT TIME ZONE 'UTC'));
 --     was re-read from the queue filtered on the now() value just written, and two
 --     claims landing on the same value each received BOTH batches - so the atomic pop
 --     was stated here but not delivered. See the note in the body.
+--
+--     A record marked as sent ("ProvisioningRequestSentUtc" is set) is never claimed:
+--     its provisioning request may have reached MyAdmin, which carries a provisioning
+--     through and bills it whether or not the adapter is still waiting. Once the mark
+--     is older than the stale threshold, the record is moved to Q_ProvisionDevicesFail
+--     with a reason saying so (since 5.3.0.0).
 -- Parameters:
 --   p_batch_size: Maximum number of records to claim in a single batch.
 --   p_stale_threshold_minutes: Minutes after which an "in progress" record is
---                              considered stale and eligible for reclaim.
+--                              considered stale and eligible for reclaim, and after
+--                              which a record marked as sent is moved to
+--                              Q_ProvisionDevicesFail.
 --   p_max_claim_attempts: Claims a record may accumulate before it is treated as
 --                         poison and moved to Q_ProvisionDevicesFail. NULL reclaims
 --                         indefinitely, which is the behaviour before 5.2.0.0.
@@ -1199,6 +1236,65 @@ DECLARE
     v_processing_start_time_utc timestamp without time zone := (now() AT TIME ZONE 'UTC');
     v_stale_threshold timestamp without time zone := (now() AT TIME ZONE 'UTC') - (p_stale_threshold_minutes * interval '1 minute');
 BEGIN
+    -- Fail out rows whose provisioning request may have reached MyAdmin and whose result
+    -- was never recorded. The adapter marks a row ("ProvisioningRequestSentUtc"), in a
+    -- write committed on its own, immediately before each attempt it sends, and clears
+    -- the mark when MyAdmin rejects the attempt before processing it; a recorded result
+    -- deletes the row. So a marked row is one the adapter stopped or failed on after its
+    -- request may have been sent - a stop whose grace period ended mid-request, a result
+    -- that could not be written, a process that died. MyAdmin carries a provisioning
+    -- through, and bills it, whether or not its client is still waiting, so claiming such
+    -- a row would provision the device a second time: the claim below never takes a
+    -- marked row, and once its mark is stale this statement moves it to the fail table,
+    -- where an operator checks MyAdmin before queueing the device again. The reason
+    -- carries the phrase "may already have provisioned (and billed) this device", which
+    -- the adapter's other such failures carry too.
+    --
+    -- The MARK, not the claim, must be stale. One claim covers up to p_batch_size devices,
+    -- sent one after another, so the device in flight may have been claimed long ago and
+    -- marked seconds ago; testing the claim time would fail a request still in flight on
+    -- another instance, whose own write of the result would then miss its row. The mark is
+    -- always written after its claim, so a stale mark implies a stale claim, and a row an
+    -- operator left at "ProcessingStatus" 1 with no claim time is not stranded.
+    --
+    -- It runs before every claim and is not tied to p_max_claim_attempts. It is bounded by
+    -- p_batch_size, its subquery taking rows ORDER BY "id", then FOR UPDATE SKIP LOCKED, as
+    -- the exhausted-row sweep below does and for the same reasons. The explicit
+    -- "ProvisioningRequestSentUtc" IS NOT NULL is what lets the planner use the queue's
+    -- partial _RequestSent index, which holds only marked rows.
+    --
+    -- The reason is concatenated only from values that are never NULL - the CASE for the
+    -- account covers a missing "ErpNo" (NULL or empty, as the adapter treats it) - so it is
+    -- never NULL itself. to_char gives YYYY-MM-DD HH24:MI:SS.
+    WITH sent AS (
+        DELETE FROM gda."Q_ProvisionDevices" q
+        WHERE q."id" IN (
+            SELECT q2."id"
+            FROM gda."Q_ProvisionDevices" q2
+            WHERE q2."ProvisioningRequestSentUtc" IS NOT NULL
+              AND q2."ProvisioningRequestSentUtc" < v_stale_threshold
+            ORDER BY q2."id"
+            LIMIT p_batch_size
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING q.*
+    )
+    INSERT INTO gda."Q_ProvisionDevicesFail" (
+        "OriginalQueueId",
+        "ThirdPartyId", "ErpNo", "HardwareId", "ProductId", "PromoCode", "SubPlan",
+        "OriginalRecordLastChangedUtc", "FailureReason")
+    SELECT s."id",
+           s."ThirdPartyId", s."ErpNo", s."HardwareId", s."ProductId",
+           s."PromoCode", s."SubPlan",
+           s."RecordLastChangedUtc",
+           'MyAdmin may already have provisioned (and billed) this device: a provisioning request for it was sent at '
+           || to_char(s."ProvisioningRequestSentUtc", 'YYYY-MM-DD HH24:MI:SS')
+           || ' UTC and its result was never recorded (the adapter stopped or failed before recording it). Check MyAdmin for a device provisioned to '
+           || CASE WHEN NULLIF(s."ErpNo", '') IS NULL THEN 'its account (no ErpNo given)' ELSE 'account ''' || s."ErpNo" || '''' END
+           || ' under product ' || s."ProductId"
+           || ' since then before queueing ThirdPartyId ''' || s."ThirdPartyId" || ''' again.'
+    FROM sent s;
+
     -- Fail out rows that have exhausted their claim attempts, so they stop being
     -- reclaimed forever. A stale row is reclaimed with RetryCount + 1 and retried on
     -- every pass, so without this a record the DIG API will never accept occupies a
@@ -1256,6 +1352,11 @@ BEGIN
     -- "RetryCount" >= p_max_claim_attempts implies it for every parameter value, and would then
     -- read the whole queue before every claim - in the healthy case, where nothing qualifies,
     -- most of all.
+    --
+    -- A row marked as sent is left alone (since 5.3.0.0). One whose mark is recent may be in
+    -- flight on another instance, and must not be deleted under it; once its mark is stale,
+    -- the statement above moves it to the fail table with the reason that MyAdmin may already
+    -- have provisioned it, which "Exceeded" would hide.
     IF p_max_claim_attempts IS NOT NULL THEN
         WITH exhausted AS (
             DELETE FROM gda."Q_ProvisionDevices" q
@@ -1266,6 +1367,7 @@ BEGIN
                   AND q2."RetryCount" > 0
                   AND (q2."ProcessingStatus" = 0
                        OR q2."ProcessingStartTimeUtc" < v_stale_threshold)
+                  AND q2."ProvisioningRequestSentUtc" IS NULL
                 ORDER BY q2."id"
                 LIMIT p_batch_size
                 FOR UPDATE SKIP LOCKED
@@ -1297,12 +1399,18 @@ BEGIN
     -- unique - a bulk insert can land many rows on one value - and rows tied on it have
     -- no defined relative order, so which of them a LIMIT takes, and the order the
     -- batch comes back in, could differ between two runs of this function.
+    --
+    -- A row marked as sent is never claimed, on either arm of the OR (since 5.3.0.0): see the
+    -- first statement above. The predicate is a residual one; the _RecordCreationTimeUtc
+    -- index still drives the claim. Every row returned therefore has
+    -- "ProvisioningRequestSentUtc" NULL.
     RETURN QUERY
     WITH claimed AS (
         SELECT q2."id"
         FROM gda."Q_ProvisionDevices" q2
-        WHERE q2."ProcessingStatus" = 0
-           OR (q2."ProcessingStatus" = 1 AND q2."ProcessingStartTimeUtc" < v_stale_threshold)
+        WHERE (q2."ProcessingStatus" = 0
+               OR (q2."ProcessingStatus" = 1 AND q2."ProcessingStartTimeUtc" < v_stale_threshold))
+          AND q2."ProvisioningRequestSentUtc" IS NULL
         ORDER BY q2."RecordCreationTimeUtc", q2."id"
         LIMIT p_batch_size
         FOR UPDATE SKIP LOCKED
@@ -4193,10 +4301,40 @@ CREATE TABLE gda."DigPartitionInfo" (
 
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 -- Create Function: spManageDigPartitions
---
+DROP FUNCTION IF EXISTS gda."spManageDigPartitions"(timestamp without time zone, text);
+
 -- Creates the period partitions the partitioned gda tables need, through until
--- the end of the next calendar month. The DatabaseMaintenanceService runs it
--- periodically so that a partition always exists before there is data for it.
+-- the end of the next calendar month, in batches. One call creates at most
+-- MaxPartitionsToCreate partitions, and returns TRUE when more remain to be
+-- created, or FALSE when none do: call it again, in a new transaction, until it
+-- returns FALSE. The DatabaseMaintenanceService does exactly that, periodically,
+-- so that a partition always exists before there is data for it.
+--
+-- Why batches: a transaction keeps every lock it takes until it ends, and
+-- creating a partition locks the partition, its two indexes, and its TOAST table
+-- and TOAST index - about five entries in the server's shared lock table, which
+-- every database on the server shares and whose size is fixed when the server
+-- starts (max_locks_per_transaction x the number of connection, worker and
+-- prepared-transaction slots: 7,808 entries with PostgreSQL's default settings).
+-- Before version 5.3.0.0 one call created every missing partition in one
+-- transaction. On the daily interval that can need more entries than the whole
+-- server has - the first run after partitioning was introduced starts at the
+-- oldest failure record, so a few months of history was enough - and the call
+-- then failed with "out of shared memory" on every run, because the work never
+-- shrank, while any other session on the server could fail the same way. A
+-- batch is made of whole periods: the oldest periods still to create, as many
+-- as fit within MaxPartitionsToCreate partitions across all the tables, and
+-- always at least one, even if that one period alone holds more. With the
+-- thirteen tables this schema has, the default of 180 is thirteen periods, 169
+-- partitions, and keeps a call under a thousand entries.
+--
+-- The DROP before this comment: before version 5.3.0.0 the function took two
+-- arguments and returned void. A function's return type can't be changed in
+-- place, and the two-argument version must not be left beside this one: a call
+-- giving two arguments would then match both, and PostgreSQL would refuse it as
+-- ambiguous. A call giving two arguments now means this function with the
+-- default MaxPartitionsToCreate. Dropping it also discards any privilege granted
+-- on it by hand; the grants below are the ones the adapter needs.
 --
 -- Modelled on the MyGeotab API Adapter's public."spManagePartitions", with
 -- three deliberate divergences:
@@ -4212,14 +4350,23 @@ CREATE TABLE gda."DigPartitionInfo" (
 --      DEFAULT partition holds a row that would belong to it, and immediately
 --      after an install or upgrade EVERY row is in DEFAULT. Without this the
 --      first run would fail on any database that already has failure records.
+--      A call moves the rows of the periods in its own batch; a row dated in a
+--      period that a later call creates stays in DEFAULT until that call.
 --
 -- Parameters:
---   MinDateTimeUtc:    Earliest date to create partitions from, on first run.
---                      Pinned in DigPartitionInfo thereafter and may not move
---                      earlier. It should be no later than the oldest existing
---                      RecordCreationTimeUtc, or those rows stay in DEFAULT and
---                      cannot be reclaimed by period.
---   PartitionInterval: 'monthly', 'weekly' or 'daily'. Pinned on first run.
+--   MinDateTimeUtc:        Earliest date to create partitions from, on first
+--                          run. Pinned in DigPartitionInfo thereafter and may not
+--                          move earlier. It should be no later than the oldest
+--                          existing RecordCreationTimeUtc, or those rows stay in
+--                          DEFAULT and cannot be reclaimed by period.
+--   PartitionInterval:     'monthly', 'weekly' or 'daily'. Pinned on first run.
+--   MaxPartitionsToCreate: The most partitions one call creates, counted across
+--                          all the tables, in whole periods, and always at least
+--                          one period. 1 or more; the default is 180.
+--
+-- Returns: TRUE when partitions remain to be created after this call, so that it
+-- must be called again, in a new transaction; FALSE when none do. A call that
+-- returns TRUE has always created at least one partition.
 --
 -- Partition signature. A gda table is managed by this function, and by
 -- spRetireDigPartitions, when ALL of the following hold:
@@ -4233,8 +4380,9 @@ CREATE TABLE gda."DigPartitionInfo" (
 -- partitions for but that one will not retire would grow forever.
 CREATE OR REPLACE FUNCTION gda."spManageDigPartitions"(
     "MinDateTimeUtc" timestamp without time zone,
-    "PartitionInterval" text)
-    RETURNS void
+    "PartitionInterval" text,
+    "MaxPartitionsToCreate" integer DEFAULT 180)
+    RETURNS boolean
     LANGUAGE 'plpgsql'
     COST 100
     VOLATILE PARALLEL UNSAFE
@@ -4255,11 +4403,24 @@ DECLARE
     resume_start DATE;
     period_count integer;
 
-    parent RECORD;
+    managed_oids OID[];
+    managed_names TEXT[];
+    managed_key_columns TEXT[];
+    managed_owners TEXT[];
+    table_index integer;
+    candidate_tables integer[];
+    candidate_starts DATE[];
+    candidate_index integer;
+    group_start DATE;
+    group_size BIGINT;
+    partitions_in_batch BIGINT := 0;
+    batch_start DATE;
+    create_until DATE;
+    more_remain BOOLEAN := FALSE;
+
     default_child TEXT;
     default_has_rows BOOLEAN;
     default_detached BOOLEAN;
-    missing_count integer;
     period_ranges TSRANGE[];
     partition_start DATE;
     partition_end DATE;
@@ -4305,6 +4466,13 @@ BEGIN
                         min_date_utc, max_date_utc;
     END IF;
 
+    -- At least one partition per call, or no call could ever make progress. Checked
+    -- before the arguments are pinned below, so a refused call pins nothing.
+    IF "MaxPartitionsToCreate" IS NULL OR "MaxPartitionsToCreate" < 1 THEN
+        RAISE EXCEPTION 'ERROR: MaxPartitionsToCreate must be 1 or more. [MaxPartitionsToCreate: %]',
+                        COALESCE("MaxPartitionsToCreate"::TEXT, 'NULL');
+    END IF;
+
     -- Pin the arguments on the first run; enforce them on every run thereafter.
     IF EXISTS (SELECT 1 FROM gda."DigPartitionInfo") THEN
         SELECT "InitialMinDateTimeUtc", "InitialPartitionInterval"
@@ -4346,15 +4514,16 @@ BEGIN
     -- the series back. A candidate table with NO period partitions at all
     -- COALESCEs to one interval below series_start, which resumes nowhere and
     -- leaves the pinned start in force. Every uncertain case therefore degrades to
-    -- the previous behaviour, which is wasteful but never skips a partition.
+    -- the previous behaviour, which is wasteful but never skips a partition. The
+    -- batches below change none of this: each call resumes from the partitions
+    -- the calls before it created.
     --
     -- The WHERE clause below is the PARTITION SIGNATURE from this function's header,
-    -- in full and character for character as the creation loop and
+    -- in full and character for character as the managed-table query in Step 2 and
     -- spRetireDigPartitions carry it. Keeping it a strict copy is not tidiness: a
-    -- table counted here but skipped by the creation loop contributes a maximum for
-    -- partitions that will never be created, which drags the MIN down to
-    -- series_start and silently switches this whole resume off. All three copies
-    -- change together.
+    -- table counted here but skipped by Step 2 contributes a maximum for partitions
+    -- that will never be created, which drags the MIN down to series_start and
+    -- silently switches this whole resume off. All three copies change together.
     SELECT MIN(COALESCE(t.newest_period_start, (series_start - partition_interval)::DATE))
     INTO resume_start
     FROM (
@@ -4414,102 +4583,131 @@ BEGIN
     start_time := end_time;
 
     -- ======================================================================================
-    -- Step 2: Create the missing period partitions.
+    -- Step 2: Create this call's batch of the missing period partitions.
     RAISE NOTICE 'Step 2 [Creating partitions]...';
 
-    FOR parent IN
-        SELECT p.oid                                  AS parent_oid,
-               p.relname                              AS parent_name,
-               a.attname                              AS key_column,
-               pg_catalog.pg_get_userbyid(p.relowner) AS parent_owner
-        FROM pg_catalog.pg_partitioned_table pt
-        JOIN pg_catalog.pg_class p        ON p.oid = pt.partrelid
-        JOIN pg_catalog.pg_namespace n    ON n.oid = p.relnamespace AND n.nspname = 'gda'
-        JOIN pg_catalog.pg_attribute a    ON a.attrelid = pt.partrelid AND a.attnum = pt.partattrs[0]
-        WHERE pt.partstrat = 'r'
-          AND pt.partnatts = 1
-          AND a.atttypid = 'timestamp without time zone'::regtype
-          AND EXISTS (
-              SELECT 1
-              FROM pg_catalog.pg_inherits i
-              JOIN pg_catalog.pg_class dc ON dc.oid = i.inhrelid
-              WHERE i.inhparent = p.oid
-                AND dc.relname = p.relname || '_default'
-                AND pg_catalog.pg_get_expr(dc.relpartbound, dc.oid) = 'DEFAULT')
-          AND NOT EXISTS (
-              SELECT 1
-              FROM pg_catalog.pg_inherits i
-              JOIN pg_catalog.pg_class nc ON nc.oid = i.inhrelid
-              WHERE i.inhparent = p.oid
-                AND pg_catalog.pg_get_expr(nc.relpartbound, nc.oid) <> 'DEFAULT'
-                AND nc.relname !~ ('^' || p.relname || '_[0-9]{6}([0-9]{2})?$'))
-        ORDER BY p.relname
+    -- The managed tables, read ONCE, into arrays that the candidate pass and the
+    -- creation loop below both use. The WHERE clause is the partition signature; see
+    -- the note on the resume above.
+    SELECT COALESCE(array_agg(p.oid ORDER BY p.relname), '{}'),
+           COALESCE(array_agg(p.relname::TEXT ORDER BY p.relname), '{}'),
+           COALESCE(array_agg(a.attname::TEXT ORDER BY p.relname), '{}'),
+           COALESCE(array_agg(pg_catalog.pg_get_userbyid(p.relowner)::TEXT ORDER BY p.relname), '{}')
+    INTO managed_oids, managed_names, managed_key_columns, managed_owners
+    FROM pg_catalog.pg_partitioned_table pt
+    JOIN pg_catalog.pg_class p        ON p.oid = pt.partrelid
+    JOIN pg_catalog.pg_namespace n    ON n.oid = p.relnamespace AND n.nspname = 'gda'
+    JOIN pg_catalog.pg_attribute a    ON a.attrelid = pt.partrelid AND a.attnum = pt.partattrs[0]
+    WHERE pt.partstrat = 'r'
+      AND pt.partnatts = 1
+      AND a.atttypid = 'timestamp without time zone'::regtype
+      AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_inherits i
+          JOIN pg_catalog.pg_class dc ON dc.oid = i.inhrelid
+          WHERE i.inhparent = p.oid
+            AND dc.relname = p.relname || '_default'
+            AND pg_catalog.pg_get_expr(dc.relpartbound, dc.oid) = 'DEFAULT')
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_inherits i
+          JOIN pg_catalog.pg_class nc ON nc.oid = i.inhrelid
+          WHERE i.inhparent = p.oid
+            AND pg_catalog.pg_get_expr(nc.relpartbound, nc.oid) <> 'DEFAULT'
+            AND nc.relname !~ ('^' || p.relname || '_[0-9]{6}([0-9]{2})?$'));
+
+    -- The candidate pass: the partitions still to create, every managed table's
+    -- periods from the resumed start through max_date_utc, less those that already
+    -- exist, matched by name in gda. Catalog lookups only, so it takes no lock, and
+    -- on the overwhelmingly common run, which finds nothing to create, it is all
+    -- this step does. Ordered oldest period first. This one list decides both where
+    -- this call's batch ends and what the creation loop creates, so the two cannot
+    -- disagree.
+    SELECT COALESCE(array_agg(t.table_index::integer ORDER BY s.period_start, t.table_index), '{}'),
+           COALESCE(array_agg(s.period_start ORDER BY s.period_start, t.table_index), '{}')
+    INTO candidate_tables, candidate_starts
+    FROM unnest(managed_names) WITH ORDINALITY AS t(table_name, table_index)
+    CROSS JOIN LATERAL (
+        SELECT g::DATE AS period_start
+        FROM generate_series(series_start::timestamp, max_date_utc::timestamp, partition_interval) AS g
+    ) s
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
+        WHERE cn.nspname = 'gda'
+          AND c.relname = t.table_name || '_' ||
+              CASE WHEN "PartitionInterval" = 'monthly' THEN to_char(s.period_start, 'YYYYMM')
+                   ELSE to_char(s.period_start, 'YYYYMMDD') END);
+
+    -- This call's batch: whole periods, oldest first, as many as fit within
+    -- MaxPartitionsToCreate partitions across all the tables, and always the first
+    -- period with any to create. The first period left out is where the batch ends
+    -- (create_until); nothing from it onward is created or moved by this call.
+    FOR group_start, group_size IN
+        SELECT u.period_start, count(*)
+        FROM unnest(candidate_starts) AS u(period_start)
+        GROUP BY u.period_start
+        ORDER BY u.period_start
     LOOP
+        IF partitions_in_batch > 0 AND partitions_in_batch + group_size > "MaxPartitionsToCreate" THEN
+            create_until := group_start;
+            more_remain := TRUE;
+            EXIT;
+        END IF;
+
+        IF batch_start IS NULL THEN
+            batch_start := group_start;
+        END IF;
+        partitions_in_batch := partitions_in_batch + group_size;
+    END LOOP;
+
+    FOR table_index IN 1 .. COALESCE(array_length(managed_oids, 1), 0) LOOP
         tables_processed := tables_processed + 1;
-        default_child := parent.parent_name || '_default';
+        default_child := managed_names[table_index] || '_default';
         default_detached := FALSE;
-        missing_count := 0;
 
-        -- First pass: is there anything to do for this table at all? On the
-        -- overwhelmingly common run there is not, and this keeps that case down
-        -- to a handful of catalog lookups with no locks taken.
-        FOR partition_start IN
-            SELECT generate_series(series_start::timestamp, max_date_utc::timestamp, partition_interval)::DATE
-        LOOP
-            partition_name := parent.parent_name || '_' ||
-                CASE WHEN "PartitionInterval" = 'monthly' THEN to_char(partition_start, 'YYYYMM')
-                     ELSE to_char(partition_start, 'YYYYMMDD') END;
-
-            IF NOT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
-                WHERE c.relname = partition_name AND cn.nspname = 'gda')
-            THEN
-                missing_count := missing_count + 1;
-            END IF;
-        END LOOP;
-
-        IF missing_count = 0 THEN
+        -- Nothing of this table's in this call's batch: no lock is taken on it.
+        IF NOT EXISTS (
+            SELECT 1
+            FROM generate_subscripts(candidate_tables, 1) AS ci
+            WHERE candidate_tables[ci] = table_index
+              AND (create_until IS NULL OR candidate_starts[ci] < create_until))
+        THEN
             CONTINUE;
         END IF;
 
         -- PostgreSQL validates a new partition against the DEFAULT partition and
         -- refuses if any row there would have belonged to it. Detaching DEFAULT
-        -- first sidesteps that, and lets those rows be filed afterwards. The
-        -- whole function is one transaction, so a failure anywhere below rolls
-        -- the detach back with it - DEFAULT is never left detached.
+        -- first sidesteps that, and lets those rows be filed afterwards. Each call
+        -- is one transaction, so a failure anywhere below rolls the detach back
+        -- with it - DEFAULT is never left detached.
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM gda.%I)', default_child) INTO default_has_rows;
 
         IF default_has_rows THEN
-            EXECUTE format('ALTER TABLE gda.%I DETACH PARTITION gda.%I', parent.parent_name, default_child);
+            EXECUTE format('ALTER TABLE gda.%I DETACH PARTITION gda.%I', managed_names[table_index], default_child);
             default_detached := TRUE;
-            RAISE NOTICE '> %: DEFAULT partition holds rows; detached it so the new partitions can be created.', parent.parent_name;
+            RAISE NOTICE '> %: DEFAULT partition holds rows; detached it so the new partitions can be created.', managed_names[table_index];
         END IF;
 
-        -- Second pass: create them.
-        FOR partition_start IN
-            SELECT generate_series(series_start::timestamp, max_date_utc::timestamp, partition_interval)::DATE
-        LOOP
+        -- Create this table's partitions in this call's batch, oldest first.
+        FOR candidate_index IN 1 .. COALESCE(array_length(candidate_tables, 1), 0) LOOP
+            CONTINUE WHEN candidate_tables[candidate_index] <> table_index;
+            partition_start := candidate_starts[candidate_index];
+            CONTINUE WHEN create_until IS NOT NULL AND partition_start >= create_until;
+
             partition_end := (partition_start + partition_interval)::DATE;
-            partition_name := parent.parent_name || '_' ||
+            partition_name := managed_names[table_index] || '_' ||
                 CASE WHEN "PartitionInterval" = 'monthly' THEN to_char(partition_start, 'YYYYMM')
                      ELSE to_char(partition_start, 'YYYYMMDD') END;
 
-            IF NOT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
-                WHERE c.relname = partition_name AND cn.nspname = 'gda')
-            THEN
-                EXECUTE format('CREATE TABLE gda.%I PARTITION OF gda.%I FOR VALUES FROM (%L) TO (%L)',
-                               partition_name, parent.parent_name, partition_start, partition_end);
-                -- Match the parent's owner, so a partition created by a
-                -- superuser is still writable by the adapter's own role.
-                EXECUTE format('ALTER TABLE gda.%I OWNER TO %I', partition_name, parent.parent_owner);
-                partitions_created := partitions_created + 1;
-                RAISE NOTICE '> Created partition %.', partition_name;
-            END IF;
+            EXECUTE format('CREATE TABLE gda.%I PARTITION OF gda.%I FOR VALUES FROM (%L) TO (%L)',
+                           partition_name, managed_names[table_index], partition_start, partition_end);
+            -- Match the parent's owner, so a partition created by a
+            -- superuser is still writable by the adapter's own role.
+            EXECUTE format('ALTER TABLE gda.%I OWNER TO %I', partition_name, managed_owners[table_index]);
+            partitions_created := partitions_created + 1;
+            RAISE NOTICE '> Created partition %.', partition_name;
         END LOOP;
 
         -- File the rows that were waiting in DEFAULT, then put DEFAULT back.
@@ -4520,6 +4718,13 @@ BEGIN
             -- period, and means no assumption that the periods are contiguous -
             -- a row falling in a gap simply stays in DEFAULT instead of being
             -- routed at a partition that does not exist.
+            --
+            -- The scan is also limited to this call's batch, from its first
+            -- period to create_until. A row dated in an older period whose
+            -- partition exists cannot be in DEFAULT (attaching DEFAULT would have
+            -- failed), so the limit moves nothing less; it keeps the rows of the
+            -- periods a later call creates where they are until that call, and
+            -- lets the scan use the key column's index.
             SELECT array_agg(tsrange(b.lo::timestamp, b.hi::timestamp, '[)'))
             INTO period_ranges
             FROM pg_catalog.pg_inherits i
@@ -4528,7 +4733,7 @@ BEGIN
                 SELECT substring(pg_catalog.pg_get_expr(c.relpartbound, c.oid) FROM 'FROM \(''([^'']+)''\)') AS lo,
                        substring(pg_catalog.pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([^'']+)''\)')   AS hi
             ) b
-            WHERE i.inhparent = parent.parent_oid
+            WHERE i.inhparent = managed_oids[table_index]
               AND b.lo IS NOT NULL
               AND b.hi IS NOT NULL;
 
@@ -4539,11 +4744,14 @@ BEGIN
                 EXECUTE format(
                     'WITH moved AS (
                          DELETE FROM gda.%I d
-                         WHERE EXISTS (SELECT 1 FROM unnest($1) r WHERE d.%I <@ r)
+                         WHERE d.%I >= $2
+                           AND d.%I < $3
+                           AND EXISTS (SELECT 1 FROM unnest($1) r WHERE d.%I <@ r)
                          RETURNING d.*)
                      INSERT INTO gda.%I OVERRIDING SYSTEM VALUE SELECT * FROM moved',
-                    default_child, parent.key_column, parent.parent_name)
-                USING period_ranges;
+                    default_child, managed_key_columns[table_index], managed_key_columns[table_index],
+                    managed_key_columns[table_index], managed_names[table_index])
+                USING period_ranges, batch_start::timestamp, COALESCE(create_until::timestamp, 'infinity'::timestamp);
                 GET DIAGNOSTICS rows_moved = ROW_COUNT;
 
                 IF rows_moved > 0 THEN
@@ -4554,9 +4762,16 @@ BEGIN
             -- This re-validates the default partition, so it fails rather than
             -- misfiling anything if a row that belongs to a period partition is
             -- somehow still here.
-            EXECUTE format('ALTER TABLE gda.%I ATTACH PARTITION gda.%I DEFAULT', parent.parent_name, default_child);
+            EXECUTE format('ALTER TABLE gda.%I ATTACH PARTITION gda.%I DEFAULT', managed_names[table_index], default_child);
         END IF;
     END LOOP;
+
+    -- A call that reports more to do must have done some, or a caller that calls
+    -- until FALSE would never stop. The batch always holds at least one period, so
+    -- this cannot happen; it is checked rather than assumed.
+    IF more_remain AND partitions_created = 0 THEN
+        RAISE EXCEPTION 'ERROR: More partitions remain to be created, but this call created none. [first period left: %]', create_until;
+    END IF;
 
     -- Log.
     end_time := CLOCK_TIMESTAMP();
@@ -4569,22 +4784,29 @@ BEGIN
     end_time := CLOCK_TIMESTAMP();
     duration_string := EXTRACT(EPOCH FROM (end_time - function_start_time)) * 1000 || ' milliseconds';
     RAISE NOTICE 'Function ''%'' executed successfully. Total Duration: %', function_name, duration_string;
+    IF more_remain THEN
+        RAISE NOTICE 'Created % partition(s); more remain, from %. Call this function again, in a new transaction, until it returns false.', partitions_created, create_until;
+    ELSE
+        RAISE NOTICE 'Created % partition(s); none remain.', partitions_created;
+    END IF;
+    RETURN more_remain;
 END;
 $BODY$;
 
-ALTER FUNCTION gda."spManageDigPartitions"(timestamp without time zone, text)
+ALTER FUNCTION gda."spManageDigPartitions"(timestamp without time zone, text, integer)
     OWNER TO geotabdigadapter_client;
 
-GRANT EXECUTE ON FUNCTION gda."spManageDigPartitions"(timestamp without time zone, text)
+GRANT EXECUTE ON FUNCTION gda."spManageDigPartitions"(timestamp without time zone, text, integer)
     TO geotabdigadapter_client;
 
-REVOKE ALL ON FUNCTION gda."spManageDigPartitions"(timestamp without time zone, text)
+REVOKE ALL ON FUNCTION gda."spManageDigPartitions"(timestamp without time zone, text, integer)
     FROM PUBLIC;
 
 
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 -- Create Function: spRetireDigPartitions
---
+DROP FUNCTION IF EXISTS gda."spRetireDigPartitions"(timestamp without time zone, boolean);
+
 -- Reclaims the space held by failure records older than a cutoff, by dropping
 -- whole partitions rather than by deleting rows. The DatabaseMaintenanceService
 -- calls it with Execute => true when automatic retention is enabled; an
@@ -4598,6 +4820,43 @@ REVOKE ALL ON FUNCTION gda."spManageDigPartitions"(timestamp without time zone, 
 -- lies before the cutoff are dropped, so the current period is never affected,
 -- but the records inside a dropped partition are gone. Take a backup, or set
 -- EnableAutomaticRetention to false, if the failure history has to be kept.
+--
+-- In Execute mode it works in batches. One call retires at most
+-- MaxPartitionsToRetire partitions, and the "MorePartitionsRemain" column, the
+-- same on every row the call returns, is TRUE when the call stopped because it
+-- reached that number: call it again, in a new transaction, until it is FALSE.
+-- The DatabaseMaintenanceService does exactly that. Each call is its own
+-- transaction, so the partitions an earlier call retired stay retired whatever
+-- happens to a later one.
+--
+-- Why batches: a transaction keeps every lock it takes until it ends, and
+-- detaching and dropping a partition locks the partition, its indexes, and its
+-- TOAST table and TOAST index - about nine entries in the server's shared lock
+-- table, which every database on the server shares and whose size is fixed when
+-- the server starts (7,808 entries with PostgreSQL's default settings). Before
+-- version 5.3.0.0 one call retired everything retirable in one transaction, and
+-- on the daily interval a few months of history past the cutoff was enough to
+-- need more entries than the whole server has: the call then failed with "out
+-- of shared memory" on every run, while any other session on the server could
+-- fail the same way. The default of 100 keeps a call under a thousand entries.
+--
+-- The walk goes oldest period first across all the tables, and each DEFAULT
+-- partition comes after every period partition, so a parent is still locked
+-- before its DEFAULT partition, as before. Each partition detached and dropped,
+-- and each DEFAULT partition emptied, counts one towards MaxPartitionsToRetire.
+-- "MorePartitionsRemain" means the call stopped at that number and nothing else:
+-- when what it retired was exactly the last of what was retirable, the next call
+-- finds nothing and returns FALSE. Report mode removes nothing and takes no
+-- DETACH or TRUNCATE lock, so it is not capped: it reports everything retirable,
+-- its "MorePartitionsRemain" is always FALSE, and its summary says how many
+-- Execute calls that is.
+--
+-- The DROP before this comment: before version 5.3.0.0 the function took two
+-- arguments and returned three columns. A function's result type can't be
+-- changed in place, and the two-argument version must not be left beside this
+-- one: a call giving one or two arguments would then match both, and PostgreSQL
+-- would refuse it as ambiguous. Dropping it also discards any privilege granted
+-- on it by hand; the grants below are the ones the adapter needs.
 --
 -- The DEFAULT partition has no range to compare against the cutoff, so it can
 -- never be retired BY PERIOD - but it is not exempt from retention. It is
@@ -4626,16 +4885,25 @@ REVOKE ALL ON FUNCTION gda."spManageDigPartitions"(timestamp without time zone, 
 -- referencing row.
 --
 -- Parameters:
---   OlderThan: Partitions whose whole range precedes this are retirable.
---   Execute:   FALSE (the default) reports; TRUE performs.
+--   OlderThan:             Partitions whose whole range precedes this are
+--                          retirable.
+--   Execute:               FALSE (the default) reports; TRUE performs.
+--   MaxPartitionsToRetire: The most partitions one call retires in Execute mode,
+--                          a DEFAULT partition emptied counting as one. 1 or
+--                          more, in report mode too; the default is 100.
+--
+-- Returns: one row per partition retired or declined, then a summary row. Every
+-- row carries the same "MorePartitionsRemain"; the rows are produced only once
+-- the walk has ended, which is what lets that column be the same on all of them.
 --
 -- The partition signature is the one documented on spManageDigPartitions, and
 -- the predicate below is deliberately identical to that function's. The two
 -- MUST agree: a table one manages and the other ignores would grow forever.
 CREATE OR REPLACE FUNCTION gda."spRetireDigPartitions"(
     "OlderThan" timestamp without time zone,
-    "Execute" boolean DEFAULT false)
-    RETURNS TABLE("Object" text, "Action" text, "Detail" text)
+    "Execute" boolean DEFAULT false,
+    "MaxPartitionsToRetire" integer DEFAULT 100)
+    RETURNS TABLE("Object" text, "Action" text, "Detail" text, "MorePartitionsRemain" boolean)
     LANGUAGE 'plpgsql'
     COST 100
     VOLATILE PARALLEL UNSAFE
@@ -4654,6 +4922,12 @@ DECLARE
     default_all_retirable boolean;
     candidates integer := 0;
     retired integer := 0;
+    more_remain boolean := false;
+    -- The report, held until the walk has ended; see the note on this function.
+    report_objects text[] := '{}';
+    report_actions text[] := '{}';
+    report_details text[] := '{}';
+    report_index integer;
 BEGIN
     -- ======================================================================================
     -- Validate input parameter values.
@@ -4665,6 +4939,13 @@ BEGIN
         RAISE EXCEPTION 'ERROR: OlderThan is in the future. Refusing: this would drop partitions holding current records.';
     END IF;
 
+    -- Refused in report mode as well, although report mode is not capped, so that one rule holds
+    -- for every call.
+    IF "MaxPartitionsToRetire" IS NULL OR "MaxPartitionsToRetire" < 1 THEN
+        RAISE EXCEPTION 'ERROR: MaxPartitionsToRetire must be 1 or more. [MaxPartitionsToRetire: %]',
+                        COALESCE("MaxPartitionsToRetire"::TEXT, 'NULL');
+    END IF;
+
     -- Every lock this function takes - a DEFAULT partition's ACCESS EXCLUSIVE below, and whatever
     -- DETACH and DROP take - waits at most 30 seconds. Without a limit a long reader of a fail table
     -- held the run, and the telemetry pause around it, for up to the statement timeout of an hour;
@@ -4673,13 +4954,14 @@ BEGIN
     PERFORM set_config('lock_timeout', '30s', true);
 
     IF "Execute" THEN
-        RAISE NOTICE 'EXECUTE MODE: partitions entirely older than % are being dropped. This deletes data.', "OlderThan";
+        RAISE NOTICE 'EXECUTE MODE: partitions entirely older than % are being dropped, at most % in this call. This deletes data.', "OlderThan", "MaxPartitionsToRetire";
     ELSE
         RAISE NOTICE 'REPORT ONLY: no changes are made. The report lists what Execute => true would do.';
     END IF;
 
     -- ======================================================================================
-    -- Walk every partition of every managed table, oldest first.
+    -- Walk every partition of every managed table: the period partitions oldest period first
+    -- across all the tables, then the DEFAULT partitions.
     FOR rec IN
         SELECT p.relname                                                     AS parent_name,
                c.relname                                                     AS child_name,
@@ -4710,8 +4992,18 @@ BEGIN
               WHERE i3.inhparent = p.oid
                 AND pg_catalog.pg_get_expr(nc.relpartbound, nc.oid) <> 'DEFAULT'
                 AND nc.relname !~ ('^' || p.relname || '_[0-9]{6}([0-9]{2})?$'))
-        ORDER BY p.relname, c.relname
+        ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT',
+                 substring(pg_catalog.pg_get_expr(c.relpartbound, c.oid) FROM 'FROM \(''([^'']+)''\)')::timestamp NULLS FIRST,
+                 p.relname,
+                 c.relname
     LOOP
+        -- Execute mode stops once this call has retired MaxPartitionsToRetire partitions, before
+        -- it takes any lock on the next one, and reports that more remain.
+        IF "Execute" AND retired + emptied >= "MaxPartitionsToRetire" THEN
+            more_remain := true;
+            EXIT;
+        END IF;
+
         approx_rows := CASE WHEN rec.reltuples < 0 THEN 'unknown' ELSE rec.reltuples::bigint::text END;
 
         -- The DEFAULT partition cannot be retired BY PERIOD - it has no range to
@@ -4782,7 +5074,9 @@ BEGIN
                 "Object" := 'gda."' || rec.child_name || '"';
                 "Action" := 'NOT RETIRABLE YET - DEFAULT partition';
                 "Detail" := 'Approx. ' || approx_rows || ' row(s) fall outside every period partition, and at least one of them is newer than ' || "OlderThan"::text || '. They share one partition, so they are reclaimed together once the cutoff passes all of them. Nothing is wrong; this is telling you when they go.';
-                RETURN NEXT;
+                report_objects := array_append(report_objects, "Object");
+                report_actions := array_append(report_actions, "Action");
+                report_details := array_append(report_details, "Detail");
                 CONTINUE;
             END IF;
 
@@ -4801,12 +5095,16 @@ BEGIN
                 "Object" := 'gda."' || rec.child_name || '"';
                 "Action" := 'RETIRED - DEFAULT partition emptied';
                 "Detail" := 'Every row predated ' || "OlderThan"::text || '; approx. ' || approx_rows || ' row(s); ' || rec.total_size || ' reclaimed.';
-                RETURN NEXT;
+                report_objects := array_append(report_objects, "Object");
+                report_actions := array_append(report_actions, "Action");
+                report_details := array_append(report_details, "Detail");
             ELSE
                 "Object" := 'gda."' || rec.child_name || '"';
                 "Action" := 'WOULD RETIRE - empty DEFAULT partition';
                 "Detail" := 'Every row predates ' || "OlderThan"::text || '; approx. ' || approx_rows || ' row(s); ' || rec.total_size || ' would be reclaimed.';
-                RETURN NEXT;
+                report_objects := array_append(report_objects, "Object");
+                report_actions := array_append(report_actions, "Action");
+                report_details := array_append(report_details, "Detail");
             END IF;
 
             CONTINUE;
@@ -4819,7 +5117,9 @@ BEGIN
             "Object" := 'gda."' || rec.child_name || '"';
             "Action" := 'SKIPPED - unrecognized partition bounds';
             "Detail" := rec.bounds;
-            RETURN NEXT;
+            report_objects := array_append(report_objects, "Object");
+            report_actions := array_append(report_actions, "Action");
+            report_details := array_append(report_details, "Detail");
             CONTINUE;
         END IF;
 
@@ -4840,12 +5140,16 @@ BEGIN
                 "Object" := 'gda."' || rec.child_name || '"';
                 "Action" := 'RETIRED - detached and dropped';
                 "Detail" := 'Range ' || COALESCE(lo, 'MINVALUE') || ' to ' || hi || '; approx. ' || approx_rows || ' row(s); ' || rec.total_size || ' reclaimed.';
-                RETURN NEXT;
+                report_objects := array_append(report_objects, "Object");
+                report_actions := array_append(report_actions, "Action");
+                report_details := array_append(report_details, "Detail");
             ELSE
                 "Object" := 'gda."' || rec.child_name || '"';
                 "Action" := 'WOULD RETIRE - detach and drop';
                 "Detail" := 'Range ' || COALESCE(lo, 'MINVALUE') || ' to ' || hi || '; approx. ' || approx_rows || ' row(s); ' || rec.total_size || ' would be reclaimed.';
-                RETURN NEXT;
+                report_objects := array_append(report_objects, "Object");
+                report_actions := array_append(report_actions, "Action");
+                report_details := array_append(report_details, "Detail");
             END IF;
         END IF;
     END LOOP;
@@ -4860,26 +5164,43 @@ BEGIN
                                      WHEN retired = 0 THEN emptied || ' catch-all partition(s) emptied'
                                      ELSE retired || ' partition(s) retired and ' || emptied || ' catch-all partition(s) emptied'
                                  END
+                                 || CASE WHEN more_remain THEN ' - more may remain; call again' ELSE '' END
         ELSE                     candidates || ' partition(s) would be retired'
     END;
     "Detail" := CASE
         WHEN candidates = 0 THEN 'No changes were made.'
         WHEN "Execute"      THEN 'The records in those partitions have been permanently deleted - a partition whose whole period predates the cutoff by dropping it, a catch-all partition whose every record predates the cutoff by emptying it.'
-        ELSE                     'Re-run with Execute => true to perform this. It cannot be undone.'
+                                 || CASE WHEN more_remain THEN ' This call stopped at MaxPartitionsToRetire (' || "MaxPartitionsToRetire" || '); call it again, in a new transaction, until MorePartitionsRemain is false.' ELSE '' END
+        ELSE                     'Re-run with Execute => true to perform this. It cannot be undone. At MaxPartitionsToRetire ' || "MaxPartitionsToRetire" || ', a run needs about ' || ((candidates - 1) / "MaxPartitionsToRetire" + 1) || ' call(s), each in a new transaction, until MorePartitionsRemain is false; in report mode MorePartitionsRemain is always false.'
     END;
-    RETURN NEXT;
+    report_objects := array_append(report_objects, "Object");
+    report_actions := array_append(report_actions, "Action");
+    report_details := array_append(report_details, "Detail");
+
+    IF more_remain THEN
+        RAISE NOTICE 'Retired % partition(s) and emptied % catch-all partition(s); this call stopped at % and more may remain. Call this function again, in a new transaction, until MorePartitionsRemain is false.', retired, emptied, "MaxPartitionsToRetire";
+    END IF;
+
+    -- The report, now that the walk has ended, with the same MorePartitionsRemain on every row.
+    FOR report_index IN 1 .. array_length(report_objects, 1) LOOP
+        "Object" := report_objects[report_index];
+        "Action" := report_actions[report_index];
+        "Detail" := report_details[report_index];
+        "MorePartitionsRemain" := more_remain;
+        RETURN NEXT;
+    END LOOP;
 
     RETURN;
 END;
 $BODY$;
 
-ALTER FUNCTION gda."spRetireDigPartitions"(timestamp without time zone, boolean)
+ALTER FUNCTION gda."spRetireDigPartitions"(timestamp without time zone, boolean, integer)
     OWNER TO geotabdigadapter_client;
 
-GRANT EXECUTE ON FUNCTION gda."spRetireDigPartitions"(timestamp without time zone, boolean)
+GRANT EXECUTE ON FUNCTION gda."spRetireDigPartitions"(timestamp without time zone, boolean, integer)
     TO geotabdigadapter_client;
 
-REVOKE ALL ON FUNCTION gda."spRetireDigPartitions"(timestamp without time zone, boolean)
+REVOKE ALL ON FUNCTION gda."spRetireDigPartitions"(timestamp without time zone, boolean, integer)
     FROM PUBLIC;
 
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
@@ -5035,6 +5356,13 @@ ALTER TABLE gda."DigMaintenanceLogs" OWNER TO geotabdigadapter_client;
 -- It also reads each index once. (The MyGeotab API Adapter's view named
 -- pgstattuple() once per column it took from it, and so read every index
 -- twice, until its version 5.2.0.0.)
+--
+-- The view calls it only for the indexes the catalog cannot rule out: those
+-- whose estimated bloat ratio, worked out from pg_class, pg_index, pg_attribute,
+-- pg_type and pg_stats alone, exceeds 0.25, or that have no estimate, among them,
+-- once a week, an index whose distinct count ANALYZE can't vouch for. The view
+-- lists only valid B-tree indexes, so this function is never called for
+-- another. See the view.
 CREATE OR REPLACE FUNCTION gda."fnDigIndexSpaceStats"(
 	"IndexOid" oid)
     RETURNS TABLE("FreeSpace" bigint, "TableLength" bigint)
@@ -5107,61 +5435,243 @@ ALTER VIEW gda."vwStatsForLevel1DigMaintenance" OWNER TO geotabdigadapter_client
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 -- Create View: vwStatsForLevel2DigMaintenance
 --
--- Every index in the gda schema, with its size and its bloat ratio: the fraction
--- of the index that is free space, as a RATIO (0..1). Unlike the Level 1 view
--- this applies no threshold of its own. The adapter reindexes where the bloat
--- ratio exceeds 0.3 and the index is larger than 1000 bytes, and those two
--- thresholds live only in the adapter (DigMaintenanceThresholds).
+-- Every valid B-tree index in the gda schema, with its size and its bloat
+-- ratio: the fraction of the index that is free space, as a RATIO (0..1).
+-- Unlike the Level 1 view this applies no threshold to the rows it returns. The
+-- adapter reindexes where the bloat ratio exceeds 0.3 and the index is larger
+-- than 1000 bytes, and those two thresholds live only in the adapter
+-- (DigMaintenanceThresholds).
 --
--- Reading this view reads every gda index in full, which is why the adapter
--- reads it only on a Level 2 run, and only once it has confirmed that
--- pgstattuple is usable: without the extension, or without EXECUTE on it, this
--- view raises an error.
+-- ONLY VALID B-TREE INDEXES, the only kind the adapter creates. pgstattuple
+-- raises an error for a BRIN, GIN or SP-GiST index, or an extension's; on
+-- PostgreSQL minor releases before 13.23, 14.20, 15.15, 16.11, 17.7 and 18.1 it can
+-- for a hash or GiST index too (an empty page, which a hash index gains as it
+-- grows); and it does for an invalid index of any kind, such as one that a
+-- CREATE INDEX CONCURRENTLY or REINDEX INDEX CONCURRENTLY that failed leaves
+-- behind. Before version 5.3.0.0 the view listed every index, so one such
+-- index, which a customer may add, failed every read of the view, and so every
+-- Level 2 run. Level 2 maintenance now leaves every index but a valid B-tree
+-- alone. (The adapter drops the leftovers of its own concurrent rebuilds before
+-- it reads the view; drop any other invalid index, or rebuild it with REINDEX.)
+--
+-- MEASURED ONLY WHERE THE CATALOG CANNOT RULE THE INDEX OUT. pgstattuple reads
+-- an index in full, so the view first estimates, from the catalog alone
+-- (pg_class, pg_index, pg_attribute, pg_type and pg_stats), the most free space
+-- each index could hold, and measures with pgstattuple (through
+-- fnDigIndexSpaceStats) only an index whose estimate exceeds 0.25, or that has
+-- none. IndexBloatRatioMeasured says which rows were measured: for those,
+-- IndexBloatRatio is pgstattuple's ratio, as before; for the others it is the
+-- estimate. The adapter rebuilds only a measured index.
+--
+-- The estimate is designed to err high: it counts the least space the index's
+-- entries can take, and takes the rest of its pages as free. So:
+--   - each entry is counted as its 8-byte header and 4-byte line pointer plus the
+--     average width of its key columns, with no alignment padding and no null
+--     bitmap, by the type the index stores each as (a name column, for one, is
+--     stored as a string of its own length, not in 64 bytes). A variable-width
+--     key column is counted only where the index can't compress it (it may
+--     compress a value of over 510 bytes): a varchar or char column whose longest
+--     value fits in 510 bytes. Any other counts as no bytes;
+--   - every page after the metapage is counted as 8192 bytes free less its
+--     entries, as pgstattuple counts a deleted or unused page as wholly free, so
+--     page headers, the high key on each page and every internal page but the root
+--     count as free space too;
+--   - the root page is counted as used where it is known to be an internal page,
+--     on which pgstattuple counts no free space: where the index has three pages
+--     or more and its entries take more than one leaf page holds (8152 bytes). They
+--     then fill at least two leaf pages, so a page split has completed and given
+--     the index an internal root, and a B-tree's height never decreases. Three
+--     pages alone are not enough: a crash during the first split can leave an
+--     empty page behind with the root still a leaf page;
+--   - deduplication may store a repeated key once, with a 6-byte heap pointer for
+--     each row. In a unique index whose key columns are all NOT NULL only the old
+--     versions of rows repeat, so its entries beyond the table's row count are
+--     taken to be 6 bytes each. Any other index is taken to hold as few distinct
+--     keys as it can, the largest n_distinct of any one of its key columns, or is
+--     measured when a key column's n_distinct has been set by hand (ALTER TABLE
+--     ... SET (n_distinct = ...); after resetting it, run ANALYZE, as pg_stats
+--     keeps the value set until then). n_distinct comes from ANALYZE's sample,
+--     and can be too high on a table far larger than the sample: one with more
+--     rows than the sample's size squared, divided by 20 (45 million at the
+--     default statistics target of 100). Measuring every such index on every run
+--     would read most of a large database's indexes, so such an index carries its
+--     estimate, and also has a day of the week (UTC), chosen by a hash of its
+--     oid. It is measured when that day falls after the date of the last
+--     successful Level 2 run (in DigMaintenanceLogs), up to and including today:
+--     on the daily default, on its day each week; after a day without a
+--     successful run, on the next run; and on every run when there has been no
+--     successful run for a week or more, or none yet. So an estimate too low there
+--     delays a reindex by about a week, and by another week each time the run
+--     that measures it stops at the maintenance window's end before reaching it.
+--     The dates compare the adapter's clock (StartTimeUtc) with the database
+--     server's (now()): keep the two in step.
+-- An index has no estimate, and is measured, where it is partial (ANALYZE only estimates,
+-- from a sample, how many rows it holds, and the queue indexes the claim
+-- functions use are partial); where the server's page size is not 8192 bytes
+-- (the estimate's arithmetic assumes it); where its table has never been
+-- vacuumed or analyzed; where a key column has no statistics (an expression,
+-- say); and where the estimate finds its entries would fill its pages (its
+-- inputs are then wrong). An index of one page holds only its metapage and is
+-- given 0. The estimate trusts the statistics that VACUUM and ANALYZE keep: the
+-- gap between the cutoff and the reindex threshold absorbs a row count about 7%
+-- too high, but not statistics that are wrong in other ways. The estimate
+-- keeps its own B-tree test (is_btree), which the view's filter already
+-- ensures, so that it can never apply to an index of another kind.
+--
+-- THE 0.25 BELOW IS DigMaintenanceThresholds.PG_Level2MeasureCutoff_BloatRatio,
+-- AND MUST STAY AT OR BELOW THE ADAPTER'S REINDEX THRESHOLD,
+-- PG_ReindexThreshold_BloatRatio: an index whose ratio lay between the two would
+-- carry its estimate, never be measured, and so never be reindexed. A unit test
+-- reads this script and checks both. The 2 in last_level2_run is
+-- DigMaintenanceType.Level2, which the same test checks.
+--
+-- The adapter's role needs no right beyond the ones it has: pg_stats shows a
+-- table's statistics to a role that may read the table, and
+-- geotabdigadapter_client owns every gda table. Reading the view still requires
+-- pgstattuple, and EXECUTE on it, which the adapter checks before it reads the
+-- view; without them, the view raises an error as soon as it measures an index.
 --
 -- An index on a partitioned table is not listed itself - pg_stat_user_indexes
 -- has no row for it - but the index on each of its partitions is, and each of
 -- those is reindexed on its own.
 --
--- Mirrors the MyGeotab API Adapter's public."vwStatsForLevel2DBMaintenance",
--- scoped to the gda schema instead of public, and, like that view from its
--- version 5.2.0.0, reading each index once (see fnDigIndexSpaceStats).
+-- Modelled on the MyGeotab API Adapter's public."vwStatsForLevel2DBMaintenance",
+-- scoped to the gda schema instead of public, reading this adapter's own
+-- maintenance log, and measuring through fnDigIndexSpaceStats. Its estimate
+-- counts the root page as used, as above, which spares measuring thousands of
+-- small fail-table partition indexes.
 CREATE VIEW gda."vwStatsForLevel2DigMaintenance" AS
 WITH index_info AS (
     SELECT i.schemaname,
         i.relname AS tablename,
         i.indexrelname AS indexname,
-        i.indexrelid AS index_oid
+        i.indexrelid AS index_oid,
+        i.relid AS table_oid,
+        x.indisunique,
+        x.indkey,
+        (am.amname = 'btree') AS is_btree,
+        (x.indpred IS NOT NULL) AS is_partial,
+        ic.reltuples AS index_tuples,
+        tc.reltuples AS table_tuples,
+        pg_catalog.pg_relation_size(i.indexrelid::regclass) AS index_size_bytes
     FROM pg_catalog.pg_stat_user_indexes i
+    JOIN pg_catalog.pg_index x ON x.indexrelid = i.indexrelid
+    JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_class tc ON tc.oid = i.relid
+    JOIN pg_catalog.pg_am am ON am.oid = ic.relam
     WHERE i.schemaname = 'gda'
-), pgstattuple_stats AS (
-    SELECT idx.index_oid,
-        st."FreeSpace" AS free_space,
-        st."TableLength" AS table_len
-    FROM index_info idx
-    CROSS JOIN LATERAL gda."fnDigIndexSpaceStats"(idx.index_oid) st
-), index_sizes AS (
-    SELECT index_info.index_oid,
-        pg_catalog.pg_relation_size(index_info.index_oid::regclass) AS total_size
-    FROM index_info
+      AND am.amname = 'btree'
+      AND x.indisvalid
+), key_stats AS (
+    SELECT ii.index_oid,
+        count(*) AS key_columns,
+        count(s.avg_width) AS key_columns_with_stats,
+        sum(CASE
+                WHEN t.typlen > 0
+                    OR (t.typname IN ('varchar', 'bpchar') AND ia.atttypmod > 4 AND (ia.atttypmod - 4) * 4 + 4 <= 510)
+                    THEN s.avg_width::double precision * (1 - s.null_frac)::double precision
+                ELSE 0::double precision
+            END) AS key_bytes,
+        bool_and(a.attnotnull) AS key_columns_not_null,
+        bool_or(COALESCE(a.attoptions::text LIKE '%n_distinct=%', false)) AS n_distinct_set_by_hand,
+        max(CASE WHEN s.n_distinct < 0 THEN -s.n_distinct * ii.table_tuples ELSE s.n_distinct END) AS min_distinct_keys,
+        min(COALESCE(NULLIF(a.attstattarget::integer, -1),
+            pg_catalog.current_setting('default_statistics_target')::integer)) AS statistics_target
+    FROM index_info ii
+    CROSS JOIN LATERAL unnest(ii.indkey::smallint[]) WITH ORDINALITY AS k(attnum, ord)
+    LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = ii.table_oid AND a.attnum = k.attnum AND k.attnum > 0
+    LEFT JOIN pg_catalog.pg_attribute ia ON ia.attrelid = ii.index_oid AND ia.attnum = k.ord
+    LEFT JOIN pg_catalog.pg_type t ON t.oid = ia.atttypid
+    LEFT JOIN pg_catalog.pg_stats s ON s.schemaname = ii.schemaname AND s.tablename = ii.tablename
+        AND s.attname = a.attname AND NOT s.inherited
+    GROUP BY ii.index_oid
+), live_bytes AS (
+    SELECT ii.schemaname,
+        ii.tablename,
+        ii.indexname,
+        ii.index_oid,
+        ii.index_size_bytes,
+        (ii.is_btree AND NOT ii.is_partial AND pg_catalog.current_setting('block_size') = '8192') AS estimable,
+        (NOT (ii.indisunique AND ks.key_columns_not_null)
+            AND ii.table_tuples > (300 * ks.statistics_target)::double precision ^ 2 / 20) AS distinct_count_untrusted,
+        CASE
+            WHEN ii.index_tuples < 0 OR ii.table_tuples < 0 OR ks.key_columns_with_stats < ks.key_columns
+                THEN NULL::double precision
+            WHEN ii.indisunique AND ks.key_columns_not_null
+                THEN LEAST(ii.index_tuples, ii.table_tuples) * (12 + ks.key_bytes)
+                    + GREATEST(ii.index_tuples - ii.table_tuples, 0) * 6
+            WHEN ks.n_distinct_set_by_hand
+                THEN NULL::double precision
+            ELSE LEAST(ii.index_tuples * (12 + ks.key_bytes),
+                LEAST(ks.min_distinct_keys, ii.index_tuples) * (12 + ks.key_bytes)
+                + GREATEST(ii.index_tuples - ks.min_distinct_keys, 0) * 6)
+        END AS min_live_bytes
+    FROM index_info ii
+    JOIN key_stats ks ON ks.index_oid = ii.index_oid
+), free_bytes AS (
+    SELECT lb.*,
+        ((lb.index_size_bytes / 8192
+            - CASE WHEN lb.index_size_bytes >= 3 * 8192 AND lb.min_live_bytes > 8152 THEN 2 ELSE 1 END)
+            * 8192)::double precision AS usable_bytes
+    FROM live_bytes lb
+), last_level2_run AS (
+    SELECT max(l."StartTimeUtc")::date AS last_date,
+        (pg_catalog.now() AT TIME ZONE 'UTC')::date AS today
+    FROM gda."DigMaintenanceLogs" l
+    WHERE l."MaintenanceTypeId" = 2 AND l."Success"
+), estimates AS (
+    SELECT fb.schemaname,
+        fb.tablename,
+        fb.indexname,
+        fb.index_oid,
+        fb.index_size_bytes,
+        CASE
+            WHEN NOT fb.estimable THEN NULL::double precision
+            WHEN fb.index_size_bytes <= 8192 THEN 0.0::double precision
+            WHEN fb.min_live_bytes IS NULL THEN NULL::double precision
+            WHEN fb.distinct_count_untrusted
+                AND (lr.last_date IS NULL
+                    OR pg_catalog.mod(pg_catalog.mod(pg_catalog.hashoid(fb.index_oid)::bigint + 2147483648, 7)
+                        - pg_catalog.date_part('dow', lr.last_date)::bigint + 6, 7) + 1 <= lr.today - lr.last_date)
+                THEN NULL::double precision
+            WHEN fb.usable_bytes <= fb.min_live_bytes THEN NULL::double precision
+            ELSE (fb.usable_bytes - fb.min_live_bytes) / fb.index_size_bytes::double precision
+        END AS max_bloat_ratio
+    FROM free_bytes fb
+    CROSS JOIN last_level2_run lr
 ), results AS (
-    SELECT i.indexname,
-        i.schemaname,
-        i.tablename,
-        pg_catalog.pg_size_pretty(s.total_size) AS index_size,
-        s.total_size AS index_size_bytes,
-        (ps.free_space::double precision / NULLIF(ps.table_len, 0)::double precision) AS bloat_ratio
-    FROM index_info i
-    JOIN pgstattuple_stats ps ON i.index_oid = ps.index_oid
-    JOIN index_sizes s ON i.index_oid = s.index_oid
+    SELECT e.schemaname,
+        e.tablename,
+        e.indexname,
+        e.index_oid,
+        e.index_size_bytes,
+        e.max_bloat_ratio,
+        (e.max_bloat_ratio IS NULL OR e.max_bloat_ratio > 0.25) AS measured
+    FROM estimates e
+), measurements AS (
+    SELECT r.schemaname,
+        r.tablename,
+        r.indexname,
+        r.index_size_bytes,
+        r.max_bloat_ratio,
+        r.measured,
+        CASE
+            WHEN r.measured THEN (
+                SELECT st."FreeSpace"::double precision / NULLIF(st."TableLength", 0)::double precision
+                FROM gda."fnDigIndexSpaceStats"(r.index_oid) st)
+        END AS measured_bloat_ratio
+    FROM results r
 ), orderedrows AS (
-    SELECT results.schemaname AS "SchemaName",
-        results.tablename AS "TableName",
-        results.indexname AS "IndexName",
-        results.index_size AS "IndexSizeText",
-        results.index_size_bytes AS "IndexSize",
-        COALESCE(results.bloat_ratio, 0.0::double precision) AS "IndexBloatRatio"
-    FROM results
-    ORDER BY results.index_size_bytes DESC, results.bloat_ratio DESC
+    SELECT m.schemaname AS "SchemaName",
+        m.tablename AS "TableName",
+        m.indexname AS "IndexName",
+        pg_catalog.pg_size_pretty(m.index_size_bytes) AS "IndexSizeText",
+        m.index_size_bytes AS "IndexSize",
+        COALESCE(CASE WHEN m.measured THEN m.measured_bloat_ratio ELSE m.max_bloat_ratio END, 0.0::double precision) AS "IndexBloatRatio",
+        m.measured AS "IndexBloatRatioMeasured"
+    FROM measurements m
+    ORDER BY m.index_size_bytes DESC,
+        COALESCE(CASE WHEN m.measured THEN m.measured_bloat_ratio ELSE m.max_bloat_ratio END, 0.0::double precision) DESC
 )
 SELECT row_number() OVER () AS "RowId",
     "SchemaName",
@@ -5169,7 +5679,8 @@ SELECT row_number() OVER () AS "RowId",
     "IndexName",
     "IndexSizeText",
     "IndexSize",
-    "IndexBloatRatio"
+    "IndexBloatRatio",
+    "IndexBloatRatioMeasured"
 FROM orderedrows;
 
 ALTER VIEW gda."vwStatsForLevel2DigMaintenance" OWNER TO geotabdigadapter_client;
@@ -5181,5 +5692,5 @@ ALTER VIEW gda."vwStatsForLevel2DigMaintenance" OWNER TO geotabdigadapter_client
 -- Insert a record into the MiddlewareVersionInfo table to reflect the current
 -- database version.
 INSERT INTO gda."MiddlewareVersionInfo" ("DatabaseVersion", "RecordCreationTimeUtc")
-VALUES ('5.2.0.0', (now() AT TIME ZONE 'UTC'));
+VALUES ('5.3.0.0', (now() AT TIME ZONE 'UTC'));
 /*** [END] Part 8: Database Version Update ***/

@@ -17,7 +17,7 @@ namespace MyGeotabAPIAdapter.Database
         // 2. Database changes should be included in a single script file and the filename should be formatted as 
         //    "prefix_version_suffix.sql" (e.g. "MSSQL_1.0.0.0_InitialSchemaCreation.sql") where the version 
         //    portion of the filename is equal to the value of this constant.
-        const string RequiredDIGAdapterDatabaseVersion = "5.2.0.0";
+        const string RequiredDIGAdapterDatabaseVersion = "5.3.0.0";
 
         readonly IMyAdminExceptionHelper exceptionHelper;
         readonly IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames;

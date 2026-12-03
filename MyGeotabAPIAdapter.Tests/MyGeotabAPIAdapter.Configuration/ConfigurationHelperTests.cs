@@ -77,6 +77,40 @@ namespace MyGeotabAPIAdapter.Tests
         }
 
         [Fact]
+        public void GetConfigKeyValueInt_ConfiguredValueOutOfRange_ReturnsTheDefault()
+        {
+            //Act - the configured value is 10, which falls outside the 100-200 range, so the default is used, not a bound.
+            int actual = configurationHelper.GetConfigKeyValueInt("AppSettings:Caches:Device:DeviceCacheUpdateIntervalMinutes", "", false, 100, 200, 150);
+
+            //Assert
+            Assert.Equal(150, actual);
+        }
+
+        [Theory]
+        //The configured value is 10.
+        [InlineData(1, 100, 10)]
+        [InlineData(10, 10, 10)]
+        [InlineData(100, 200, 100)]
+        [InlineData(1, 5, 5)]
+        public void GetConfigKeyValueIntClampedToRange_ReturnsTheValueLimitedToTheRange(int minimumAllowedValue, int maximumAllowedValue, int expected)
+        {
+            //Act
+            int actual = configurationHelper.GetConfigKeyValueIntClampedToRange("AppSettings:Caches:Device:DeviceCacheUpdateIntervalMinutes", "", false, minimumAllowedValue, maximumAllowedValue);
+
+            //Assert
+            Assert.Equal(expected, actual);
+        }
+
+        [Fact]
+        public void GetConfigKeyValueIntClampedToRange_ThrowsWhenTheValueIsMissingOrInvalidOrTheRangeIsInverted()
+        {
+            //Assert
+            Assert.Throws<Exception>(() => configurationHelper.GetConfigKeyValueIntClampedToRange("AppSettings:TestEmptyInt"));
+            Assert.Throws<Exception>(() => configurationHelper.GetConfigKeyValueIntClampedToRange("DatabaseSettings:DatabaseProviderType"));
+            Assert.Throws<ArgumentException>(() => configurationHelper.GetConfigKeyValueIntClampedToRange("AppSettings:Caches:Device:DeviceCacheUpdateIntervalMinutes", "", false, 200, 100));
+        }
+
+        [Fact]
         public void GetConfigKeyValueString_MethodTests()
         {
             //Arrange

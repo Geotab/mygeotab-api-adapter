@@ -8,10 +8,9 @@ using MyGeotabAPIAdapter.DIGAPI;
 using MyGeotabAPIAdapter.DIGAPI.Models;
 using MyGeotabAPIAdapter.Exceptions;
 using MyGeotabAPIAdapter.Logging;
-using MyGeotabAPIAdapter.Services;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
@@ -28,9 +27,10 @@ namespace GeotabDIGAdapter.Services
         string DefaultErrorMessagePrefix { get => $"{CurrentClassName} process caught an exception"; }
 
         // Polly-related items:
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         readonly IDIGAdapterConfiguration adapterConfiguration;
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment;
         readonly IBackgroundServiceAwaiter<InvalidRecordRetrievalService> awaiter;
         readonly IExceptionHelper exceptionHelper;
@@ -45,11 +45,16 @@ namespace GeotabDIGAdapter.Services
 
         readonly Logger logger = LogManager.GetCurrentClassLogger();
 
+        // Whether the iteration is skipping its work because the DIG API's last login gave up, so that the skip is logged
+        // once each time that state begins rather than on every iteration.
+        bool isSkippingForLoginFailure;
+
         /// <summary>
         /// Initializes a new instance of the <see cref="InvalidRecordRetrievalService"/> class.
         /// </summary>
         public InvalidRecordRetrievalService(
             IDIGAdapterConfiguration adapterConfiguration,
+            IAdapterStopTokens adapterStopTokens,
             IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment,
             IBackgroundServiceAwaiter<InvalidRecordRetrievalService> awaiter,
             IExceptionHelper exceptionHelper,
@@ -61,6 +66,7 @@ namespace GeotabDIGAdapter.Services
             IGenericEntityPersister<DbGdaDIGInvalidRecordsCursor> dbGdaDIGInvalidRecordsCursorEntityPersister)
         {
             this.adapterConfiguration = adapterConfiguration;
+            this.adapterStopTokens = adapterStopTokens;
             this.adapterEnvironment = adapterEnvironment;
             this.awaiter = awaiter;
             this.exceptionHelper = exceptionHelper;
@@ -82,18 +88,22 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // The adapter's shared stop signal ends this service's waits and retries as soon as the adapter begins to stop,
+            // whichever service the host stops first (see IAdapterStopTokens). Everything below uses the linked token.
+            using var stopTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, adapterStopTokens.Stopping);
+            var stopToken = stopTokenSource.Token;
             var delayTimeSpan = TimeSpan.FromSeconds(adapterConfiguration.InvalidRecordRetrievalServiceIntervalSeconds);
 
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stopToken.IsCancellationRequested)
             {
-                await PrepareForExecutionAsync(stoppingToken);
+                await PrepareForExecutionAsync(stopToken);
 
                 try
                 {
-                    await ExecuteIterationBusinessLogicAsync(stoppingToken);
+                    await ExecuteIterationBusinessLogicAsync(stopToken);
 
                     // Always wait for the configured interval between iterations
-                    await awaiter.WaitForConfiguredIntervalAsync(delayTimeSpan, DelayIntervalType.Wait, stoppingToken);
+                    await awaiter.WaitForConfiguredIntervalAsync(delayTimeSpan, DelayIntervalType.Wait, stopToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -123,14 +133,30 @@ namespace GeotabDIGAdapter.Services
             MethodBase? methodBase = MethodBase.GetCurrentMethod();
             logger.Trace($"Started iteration of {methodBase?.ReflectedType?.Name}.{methodBase?.Name}");
 
+            // While the DIG API's last login has given up, no DIG API call is made: each would fail at once. The service
+            // tracking record is still updated, so that the services that check this one's heartbeat don't stop too, and the
+            // loop then waits its configured interval as it does when there is nothing to do. The Orchestrator logs in again at
+            // the pace of the login back-off, and clears the state when a login succeeds.
+            if (stateMachine.IsStateReasonActive(StateReason.DIGLoginFailed))
+            {
+                if (!isSkippingForLoginFailure)
+                {
+                    isSkippingForLoginFailure = true;
+                    logger.Warn($"{CurrentClassName} is skipping its work: the DIG API login failed. See the Orchestrator's Error for what to fix. Invalid records are retrieved again once a login succeeds.");
+                }
+                await UpdateServiceTrackingRecordAsync(0, 0, 0, stoppingToken);
+                return;
+            }
+            isSkippingForLoginFailure = false;
+
             var iterationStopwatch = Stopwatch.StartNew();
 
             // Load the cursor from the database
             var cursor = await LoadCursorAsync(stoppingToken);
-            int? nextResultKey = cursor.NextResultKey == 0 ? null : cursor.NextResultKey;
-            int totalRetrieved = 0;
-            int totalPersisted = 0;
-            int totalSkippedDuplicates = 0;
+            long? nextResultKey = cursor.NextResultKey == 0 ? null : cursor.NextResultKey;
+            long totalRetrieved = 0;
+            long totalPersisted = 0;
+            long totalSkippedDuplicates = 0;
             long totalApiLatencyMs = 0;
             int apiCallCount = 0;
 
@@ -138,12 +164,30 @@ namespace GeotabDIGAdapter.Services
 
             // Continue retrieving records until no more are available
             bool hasMoreRecords = true;
+            bool isFirstPage = true;
             while (hasMoreRecords && !stoppingToken.IsCancellationRequested)
             {
-                var result = await digAPIHelper.GetInvalidRecordsAsync(
+                // Between pages, the service pauses for database maintenance if it is in progress, as it does between
+                // iterations: otherwise an iteration with many pages would hold maintenance up for as long as its calls took.
+                // A stop during the pause ends the iteration here, before another call.
+                if (!isFirstPage)
+                {
+                    await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stoppingToken);
+                    stoppingToken.ThrowIfCancellationRequested();
+                }
+                isFirstPage = false;
+
+                // A read-only call, run again after a restart without duplicates (records are matched on their GUIDs), so a
+                // stop ends its request as well as its waits. Through the awaiter, so that the service counts as paused for
+                // database maintenance while the DIG API helper retries a failing call, which can go on for a long time. If it
+                // did, it is held after DIG answers until maintenance ends, and only then records the answer; a stop during
+                // that hold simply ends the iteration, since the call can be made again. An exception is passed on at once:
+                // nothing is written for it in this iteration, and the loop pauses at its maintenance wait before any write.
+                var result = await awaiter.WaitForDIGCallAsync(() => digAPIHelper.GetInvalidRecordsAsync(
                     nextResultKey,
                     adapterConfiguration.InvalidRecordRetrievalServiceBatchSize,
-                    adapterConfiguration.TimeoutSecondsForDIGTasks);
+                    stoppingToken,
+                    stoppingToken), stoppingToken, holdAfterFailure: false);
 
                 // Track API latency
                 totalApiLatencyMs += result.ElapsedMilliseconds;
@@ -187,7 +231,7 @@ namespace GeotabDIGAdapter.Services
             }
 
             // Update service tracking with batch metrics
-            await UpdateServiceTrackingRecordAsync(totalRetrieved, totalPersisted, totalSkippedDuplicates);
+            await UpdateServiceTrackingRecordAsync(totalRetrieved, totalPersisted, totalSkippedDuplicates, stoppingToken);
 
             iterationStopwatch.Stop();
             var avgLatencyMs = apiCallCount > 0 ? totalApiLatencyMs / apiCallCount : 0;
@@ -210,7 +254,7 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         async Task<DbGdaDIGInvalidRecordsCursor> LoadCursorAsync(CancellationToken cancellationToken)
         {
-            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -222,7 +266,7 @@ namespace GeotabDIGAdapter.Services
                     NextResultKey = 0,
                     LastUpdatedUtc = DateTime.UtcNow
                 };
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>
@@ -232,7 +276,7 @@ namespace GeotabDIGAdapter.Services
         {
             cursor.DatabaseWriteOperationType = Common.DatabaseWriteOperationType.Update;
 
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -246,13 +290,19 @@ namespace GeotabDIGAdapter.Services
                         MyGeotabAPIAdapter.Logging.LogLevel.Debug);
                     await adapterUOW.CommitAsync();
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>
@@ -292,7 +342,7 @@ namespace GeotabDIGAdapter.Services
                     record.DatabaseWriteOperationType = Common.DatabaseWriteOperationType.Insert;
                 }
 
-                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                 {
                     using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                     using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -306,13 +356,19 @@ namespace GeotabDIGAdapter.Services
                             MyGeotabAPIAdapter.Logging.LogLevel.Debug);
                         await adapterUOW.CommitAsync();
                     }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        // The adapter is stopping: not a failure to log.
+                        await adapterUOW.RollBackAsync();
+                        throw;
+                    }
                     catch (Exception ex)
                     {
                         exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                         await adapterUOW.RollBackAsync();
                         throw;
                     }
-                }, new Context());
+                }, new Context(), cancellationToken);
             }
 
             return (newRecords.Count, skipped);
@@ -328,7 +384,7 @@ namespace GeotabDIGAdapter.Services
                 return new HashSet<string>();
             }
 
-            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -347,7 +403,7 @@ namespace GeotabDIGAdapter.Services
 
                 var existingRecords = await repo.QueryAsync(sql, null, cancellationTokenSource, false, adapterContext);
                 return existingRecords.Select(r => r.GeotabGUID).ToHashSet();
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>
@@ -522,21 +578,31 @@ namespace GeotabDIGAdapter.Services
         }
 
         /// <summary>
+        /// Converts a count to an <see cref="int"/>, limited to <see cref="int.MaxValue"/>. DIG reports its counts as 64-bit
+        /// values, whereas the service tracking record's metrics are 32-bit, and a count that large must not stop the service.
+        /// </summary>
+        static int ClampToInt32(long value)
+        {
+            return (int)Math.Min(value, int.MaxValue);
+        }
+
+        /// <summary>
         /// Updates the <see cref="DbGdaOServiceTracking"/> record associated with the <see cref="InvalidRecordRetrievalService"/> service.
         /// </summary>
         /// <param name="totalRetrieved">The total number of invalid records retrieved from the DIG API.</param>
         /// <param name="totalPersisted">The number of records successfully persisted to the database.</param>
         /// <param name="totalSkippedDuplicates">The number of duplicate records skipped.</param>
-        async Task UpdateServiceTrackingRecordAsync(int totalRetrieved, int totalPersisted, int totalSkippedDuplicates)
+        /// <param name="cancellationToken">Ends the write's retries.</param>
+        async Task UpdateServiceTrackingRecordAsync(long totalRetrieved, long totalPersisted, long totalSkippedDuplicates, CancellationToken cancellationToken)
         {
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 try
                 {
                     await serviceTracker.UpdateDbOServiceTrackingRecordWithMetricsAsync(
                         adapterContext, DIGAdapterService.InvalidRecordRetrievalService, DateTime.UtcNow,
-                        totalRetrieved, totalPersisted, totalSkippedDuplicates);
+                        ClampToInt32(totalRetrieved), ClampToInt32(totalPersisted), ClampToInt32(totalSkippedDuplicates));
                     await adapterUOW.CommitAsync();
                 }
                 catch (Exception ex)
@@ -545,7 +611,7 @@ namespace GeotabDIGAdapter.Services
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
     }
 }

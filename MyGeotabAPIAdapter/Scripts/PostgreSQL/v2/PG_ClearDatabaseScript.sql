@@ -16,9 +16,20 @@
 --     2: Clearing all database tables and reseeding identity values:
 --          - Uncomment the commented-out lines below and then execute the script
 --            to clear all tables of data. 
+--          - Run it so that it stops at the first error, with psql's -v ON_ERROR_STOP=1:
+--              psql -v ON_ERROR_STOP=1 -d <database> -f PG_ClearDatabaseScript.sql
+--            If the Cloud Analytics Publisher is installed and running, Step 0 refuses,
+--            and the clear must stop there, before anything is deleted.
+--          - If it stops part-way, correct the cause and run it again: a table
+--            whose delete failed keeps its triggers, foreign-key checks included,
+--            disabled until a run of the script completes. The adapter's merges of
+--            the nine tables with keys tables (keys_<table>) refuse to run meanwhile.
 -- ================================================================================
 
 -- /*** [START] Clean Database ***/ 
+-- -- Step 0: If the Cloud Analytics Publisher's gcap schema is installed, reset it first. The
+-- -- reset refuses while the publisher is running, which stops the clear before anything is deleted.
+-- DO $$ BEGIN IF to_regnamespace('gcap') IS NOT NULL THEN PERFORM gcap."fnResetForAdapterClear"(); END IF; END $$;
 -- -- Step 1: Delete data and reseed indexes: 
 -- delete from public."MyGeotabVersionInfo2";
 -- delete from public."DBMaintenanceLogs2";
@@ -35,30 +46,39 @@
 -- ALTER TABLE public."ChargeEvents2" DISABLE TRIGGER ALL;
 -- delete from public."ChargeEvents2";
 -- ALTER TABLE public."ChargeEvents2" ENABLE TRIGGER ALL;
+-- delete from public."keys_ChargeEvents2";
 -- ALTER TABLE public."DutyStatusAvailabilities2" DISABLE TRIGGER ALL;
 -- delete from public."DutyStatusAvailabilities2";
 -- ALTER TABLE public."DutyStatusAvailabilities2" ENABLE TRIGGER ALL;
 -- ALTER TABLE public."DutyStatusLogs2" DISABLE TRIGGER ALL;
 -- delete from public."DutyStatusLogs2";
 -- ALTER TABLE public."DutyStatusLogs2" ENABLE TRIGGER ALL;
+-- delete from public."keys_DutyStatusLogs2";
 -- ALTER TABLE public."DVIRDefectRemarks2" DISABLE TRIGGER ALL;
 -- delete from public."DVIRDefectRemarks2";
 -- ALTER TABLE public."DVIRDefectRemarks2" ENABLE TRIGGER ALL;
+-- delete from public."keys_DVIRDefectRemarks2";
 -- ALTER TABLE public."DVIRDefects2" DISABLE TRIGGER ALL;
 -- delete from public."DVIRDefects2";
 -- ALTER TABLE public."DVIRDefects2" ENABLE TRIGGER ALL;
+-- delete from public."keys_DVIRDefects2";
 -- ALTER TABLE public."DVIRLogs2" DISABLE TRIGGER ALL;
 -- delete from public."DVIRLogs2";
 -- ALTER TABLE public."DVIRLogs2" ENABLE TRIGGER ALL;
+-- delete from public."keys_DVIRLogs2";
 -- ALTER TABLE public."DriverChanges2" DISABLE TRIGGER ALL;
 -- delete from public."DriverChanges2";
 -- ALTER TABLE public."DriverChanges2" ENABLE TRIGGER ALL;
+-- delete from public."keys_DriverChanges2";
 -- ALTER TABLE public."ExceptionEvents2" DISABLE TRIGGER ALL;
 -- delete from public."ExceptionEvents2";
 -- ALTER TABLE public."ExceptionEvents2" ENABLE TRIGGER ALL;
+-- delete from public."keys_ExceptionEvents2";
+-- delete from public."ExceptionEvents2PendingRules";
 -- ALTER TABLE public."FuelAndEnergyUsed2" DISABLE TRIGGER ALL;
 -- delete from public."FuelAndEnergyUsed2";
 -- ALTER TABLE public."FuelAndEnergyUsed2" ENABLE TRIGGER ALL;
+-- delete from public."keys_FuelAndEnergyUsed2";
 -- ALTER TABLE public."Trips2" DISABLE TRIGGER ALL;
 -- delete from public."Trips2";
 -- ALTER TABLE public."Trips2" ENABLE TRIGGER ALL;
@@ -71,6 +91,7 @@
 -- ALTER TABLE public."ShipmentLogs2" DISABLE TRIGGER ALL;
 -- delete from public."ShipmentLogs2";
 -- ALTER TABLE public."ShipmentLogs2" ENABLE TRIGGER ALL;
+-- delete from public."keys_ShipmentLogs2";
 -- ALTER TABLE public."fail_DVIRDefectUpdateFailures2" DISABLE TRIGGER ALL;
 -- delete from public."fail_DVIRDefectUpdateFailures2";
 -- ALTER TABLE public."fail_DVIRDefectUpdateFailures2" ENABLE TRIGGER ALL;
@@ -156,7 +177,7 @@
 -- )
 -- VALUES (
     -- -3, 'UnknownDriverId', '1912-06-23 00:00:00', '2099-12-31 00:00:00', NULL,
-    -- NULL, 'No', NULL, true, NULL,
+    -- NULL, 'Unknown', NULL, true, NULL,
     -- 'Driver', 'UnknownDriver', 1, '1912-06-23 00:00:00'
 -- );
 -- -- Add a sentinel record to represent "NoDeviceId".

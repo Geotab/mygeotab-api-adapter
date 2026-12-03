@@ -42,6 +42,20 @@ namespace MyGeotabAPIAdapter.Configuration
         int GetConfigKeyValueInt(string keyString, string sectionString = "", bool isMasked = false, int minimumAllowedValue = int.MinValue, int maximumAllowedValue = int.MaxValue, int defaultValueIfOutsideRange = int.MinValue);
 
         /// <summary>
+        /// Parses the appsettings.json configuration file for the integer value associated with the key and section provided.
+        /// If no section is provided then the key is searched at the root level. Unlike <see cref="GetConfigKeyValueInt"/>, a value
+        /// outside the allowed range is replaced with the nearest bound (<paramref name="minimumAllowedValue"/> or
+        /// <paramref name="maximumAllowedValue"/>), not with a default, and a warning is logged.
+        /// </summary>
+        /// <param name="keyString">Configuration key value</param>
+        /// <param name="sectionString">Configuration section value</param>
+        /// <param name="isMasked">Whether the return value should be masked or not in the log file output</param>
+        /// <param name="minimumAllowedValue">Minimum value allowed; a lower value is replaced with it</param>
+        /// <param name="maximumAllowedValue">Maximum value allowed; a higher value is replaced with it</param>
+        /// <returns>Integer value associated with the key &amp; section submitted, limited to the allowed range.</returns>
+        int GetConfigKeyValueIntClampedToRange(string keyString, string sectionString = "", bool isMasked = false, int minimumAllowedValue = int.MinValue, int maximumAllowedValue = int.MaxValue);
+
+        /// <summary>
         /// Parses the appsettings.json configuration file for the string value associated with the key and section provided. 
         /// If no section is provided then the key is searched at the root level.
         /// </summary>

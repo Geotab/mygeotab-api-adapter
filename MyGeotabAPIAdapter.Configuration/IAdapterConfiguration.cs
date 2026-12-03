@@ -143,6 +143,13 @@ namespace MyGeotabAPIAdapter.Configuration
         int AuditLogFeedIntervalSeconds { get; }
 
         /// <summary>
+        /// Indicates whether the adapter records each batch it commits in the Cloud Analytics Publisher's schema (gcap), so
+        /// that the publisher can find the batch's rows. The gcap schema must be installed first. Read once at start; a
+        /// change takes effect at the next restart.
+        /// </summary>
+        bool EnableBatchManifest { get; }
+
+        /// <summary>
         /// Indicates whether a <see cref="BinaryData"/> data feed should be enabled.
         /// </summary>
         bool EnableBinaryDataFeed { get; }
@@ -453,6 +460,13 @@ namespace MyGeotabAPIAdapter.Configuration
         int LogRecordFeedIntervalSeconds { get; }
 
         /// <summary>
+        /// The age in days after which the adapter purges batch manifest rows that nothing has consumed, recording what it
+        /// purged so that the Cloud Analytics Publisher can repair the gap. Used only when <see cref="EnableBatchManifest"/>
+        /// is true.
+        /// </summary>
+        int ManifestMaxAgeDays { get; }
+
+        /// <summary>
         /// The comma-separated list of <see cref="Id"/>s of of specific <see cref="Diagnostic"/> entities for which minimum interval sampling of <see cref="StatusData"/> and/or <see cref="LogRecord"/> entities should be applied. <see cref="ExcludeDiagnosticsToTrack"/> must be false. Items in this list must also be included in the <see cref="DiagnosticsToTrackList"/> list and the wildcard value (*) cannot be used. There can be more Diagnostic Ids listed in the <see cref="DiagnosticsToTrackList"/> list than the <see cref="MinimumIntervalSamplingDiagnosticsList"/> list (i.e. minimum interval sampling can be applied to a subset of the list of Diagnostics being tracked with all StatusData being pulled for the rest of the items in the <see cref="DiagnosticsToTrackList"/> list.
         /// </summary>
         string MinimumIntervalSamplingDiagnosticsList {  get; }
@@ -568,12 +582,12 @@ namespace MyGeotabAPIAdapter.Configuration
         bool StatusDataLocationServicePopulateSpeed { get; }
 
         /// <summary>
-        /// The maximum number of seconds that a MyGeotab API call <see cref="System.Threading.Tasks.Task"/> or batch thereof can take to be completed before it is deemed that there is a MyGeotab connectivity issue and a <see cref="MyGeotabConnectionException"/> will be thrown.
+        /// The maximum number of seconds that a MyGeotab API call may wait for a response. A call that does not get one within this time is retried, each attempt with the same limit, after a wait that grows with the attempts, until a response arrives or the adapter stops.
         /// </summary>
         int TimeoutSecondsForMyGeotabTasks { get; }
 
         /// <summary>
-        /// Indicates whether zone stops are to be tracked. If <c>false</c>, <see cref="Zone"/> objects will not be cached and <see cref="ExceptionEvent"/>s of the <see cref="ExceptionRuleBaseType.ZoneStop"/> type will be excluded when processing results of the <see cref="ExceptionEvent"/> feed.
+        /// Indicates whether zone stops are to be tracked. If <c>false</c>, <see cref="Rule"/>s of the <see cref="ExceptionRuleBaseType.ZoneStop"/> type will not be cached (and so will not be written to the adapter database), and <see cref="ExceptionEvent"/>s of such <see cref="Rule"/>s will be excluded when processing results of the <see cref="ExceptionEvent"/> feed, except any whose <see cref="Rule"/> can't be retrieved from MyGeotab (see the README's description of the TrackZoneStops setting).
         /// </summary>
         bool TrackZoneStops { get; }
 

@@ -40,6 +40,13 @@ namespace MyGeotabAPIAdapter.Logging
         /// <inheritdoc/>
         public bool ExceptionIsRelatedToDIGConnectivityLoss(Exception exception)
         {
+            // A response that won't parse came from the server, so it is not a loss of connectivity. Its message carries the
+            // JSON path, built from the response body, which may hold "Service is unavailable" as a property name.
+            if (exception is System.Text.Json.JsonException)
+            {
+                return false;
+            }
+
             if (exception.Message.Contains(DIGConnectionExceptionMessage_HttpRequestException)
                 || exception.Message.Contains(DIGConnectionExceptionMessage_ServiceUnavailable)
                 || exception is System.Net.Http.HttpRequestException

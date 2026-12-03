@@ -4,6 +4,7 @@ using MyGeotabAPIAdapter.Logging;
 using NLog;
 using Polly.Wrap;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -15,8 +16,18 @@ namespace MyGeotabAPIAdapter.DIGAPI
     /// </summary>
     public class DIGAPIHelper : IDIGAPIHelper
     {
-        public const int DefaultTimeoutSeconds = 30;
-        public const int MinTimeoutSeconds = 30;
+        /// <summary>
+        /// The DIG API request limit, in seconds: the timeout of the <see cref="HttpClient"/> that <see cref="CreateHttpClient"/>
+        /// builds. Each request, which is each attempt of a call, is ended after it if it is still running; a request that times
+        /// out is retried with the same limit. It is not configurable: the DIG Adapter's <c>TimeoutSecondsForDIGTasks</c> setting does not change it.
+        /// </summary>
+        public const int RequestTimeoutSeconds = 100;
+
+        /// <summary>
+        /// Creates an <see cref="HttpClient"/> for DIG API requests, whose timeout is <see cref="RequestTimeoutSeconds"/>.
+        /// </summary>
+        /// <returns>A new <see cref="HttpClient"/> whose timeout is the DIG API request limit.</returns>
+        public static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromSeconds(RequestTimeoutSeconds) };
 
         // Polly-related items:
         AsyncPolicyWrap? asyncDIGAPICallTimeoutAndRetryPolicyWrap;
@@ -42,6 +53,16 @@ namespace MyGeotabAPIAdapter.DIGAPI
         // Keeps track of the current session generation for re-authentication
         long digSessionGeneration = 0;
 
+        // The last login that gave up, or null once a login has succeeded since. While it is set, every call fails at once
+        // with a DIGLoginFailedException, and only a direct login (the Orchestrator's) may try again: see
+        // AuthenticateDIGAPIAsync and EnsureCredentials. Volatile, because the services read it on their own threads.
+        volatile LoginFailureInfo? loginFailure;
+
+        // Whether a login has ever succeeded. After one has, a helper without a usable token has lost its login, which is a
+        // DIGLoginFailedException (the services wait for the Orchestrator's next login), not the InvalidOperationException
+        // of a helper that was never logged in, which the services treat as fatal.
+        volatile bool hasLoggedIn;
+
         /// <summary>
         /// The bearer token is proactively re-authenticated once its remaining lifetime falls to this buffer (in
         /// minutes) ahead of expiry. This is an internal resilience heuristic, not an operator setting — see
@@ -51,6 +72,16 @@ namespace MyGeotabAPIAdapter.DIGAPI
         public const int ProactiveTokenRefreshBufferMinutes = 60;
 
         static readonly TimeSpan ProactiveTokenRefreshBuffer = TimeSpan.FromMinutes(ProactiveTokenRefreshBufferMinutes);
+
+        /// <summary>
+        /// The most answers to one token refresh that DIG may give as successful but reporting an error before the refresh
+        /// fails and the helper logs in again in full. Other failures in between (a timeout, a 5xx answer) are not counted,
+        /// and are retried as before. With the general retry policy's waits (1 second, then 10 seconds), the login follows
+        /// about 11 seconds after the first such answer when they come one after another; an error text saying "Service is
+        /// unavailable" is retried every second instead, and one saying "rate limit" is not retried at all, so the login then
+        /// follows sooner.
+        /// </summary>
+        public const int MaxRefreshErrorAnswers = 3;
 
         /// <summary>
         /// Maximum number of characters of a non-JSON DIG API error body retained by <see cref="ExtractErrorDetail"/>.
@@ -74,46 +105,94 @@ namespace MyGeotabAPIAdapter.DIGAPI
         /// <inheritdoc/>
         public DIGToken? CurrentRefreshToken => refreshToken;
 
+        /// <inheritdoc/>
+        public LoginFailureInfo? LoginFailure => loginFailure;
+
         /// <summary>
         /// Initializes a new instance of the <see cref="DIGAPIHelper"/> class.
         /// </summary>
         /// <param name="exceptionHelper">The <see cref="IDIGExceptionHelper"/> to use for exception handling.</param>
         /// <param name="rateLimiter">The <see cref="IDIGAPIRateLimiter"/> to use for rate limiting. If null, a default rate limiter is created.</param>
-        /// <param name="httpClient">The <see cref="HttpClient"/> to use for HTTP requests. If null, a default client is created.</param>
+        /// <param name="httpClient">The <see cref="HttpClient"/> to use for HTTP requests, whose timeout ends each request. If null, one is created by <see cref="CreateHttpClient"/>, with a timeout of <see cref="RequestTimeoutSeconds"/>.</param>
         public DIGAPIHelper(IDIGExceptionHelper exceptionHelper, IDIGAPIRateLimiter? rateLimiter = null, HttpClient? httpClient = null)
         {
             this.exceptionHelper = exceptionHelper;
             this.rateLimiter = rateLimiter ?? new DIGAPIRateLimiter();
-            this.httpClient = httpClient ?? new HttpClient();
+            this.httpClient = httpClient ?? CreateHttpClient();
         }
 
         /// <inheritdoc/>
-        public async Task AuthenticateDIGAPIAsync(string digApiEndpoint, string username, string password, int requestTimeoutSeconds = DefaultTimeoutSeconds)
+        public async Task AuthenticateDIGAPIAsync(string digApiEndpoint, string username, string password, CancellationToken cancellationToken = default)
+        {
+            // A caller of the public method is the Orchestrator (or a tool), whose login is the one that may try again after
+            // a login has given up.
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Taken, as the re-authentication of a data call takes it, so that two logins never run at once. The login state
+            // is several fields: a login that succeeds and one that gives up, interleaved, could leave the helper with no
+            // tokens and no recorded failure.
+            await reauthenticationLock.WaitAsync(cancellationToken);
+            try
+            {
+                await AuthenticateDIGAPIAsync(digApiEndpoint, username, password, isDirectLogin: true, cancellationToken);
+
+                // A data call that was waiting for the lock to log in again finds that this login has done so.
+                Interlocked.Increment(ref digSessionGeneration);
+            }
+            finally
+            {
+                reauthenticationLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// Authenticates with the DIG API.
+        /// </summary>
+        /// <param name="digApiEndpoint">The DIG API endpoint.</param>
+        /// <param name="username">The DIG username.</param>
+        /// <param name="password">The DIG password.</param>
+        /// <param name="isDirectLogin"><c>false</c> for a re-login started by a data call (see <see cref="ReauthenticateAsync"/>). Such a login is refused while <see cref="LoginFailure"/> is set, so that only the Orchestrator logs in again after a login has given up, at the pace of its back-off.</param>
+        /// <param name="cancellationToken">Ends the authentication, including its retries and the waits between them.</param>
+        async Task AuthenticateDIGAPIAsync(string digApiEndpoint, string username, string password, bool isDirectLogin, CancellationToken cancellationToken)
         {
             const string MethodName = "Authenticate";
 
+            // A caller that has already been cancelled (the adapter is stopping) gets its cancellation before any attempt.
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Refused here, not only in ReauthenticateAsync, so that every non-direct path is covered, including the full
+            // login that follows a failed token refresh. A refusal is not a new failure: it neither counts nor resets anything.
+            var lastLoginFailure = loginFailure;
+            if (!isDirectLogin && lastLoginFailure != null)
+            {
+                throw new DIGLoginFailedException(lastLoginFailure.Cause);
+            }
+
             logger.Info($"Authenticating DIG API (URL: '{digApiEndpoint}', username: '{username}').");
 
-            // Reset authentication state.
-            bearerToken = null;
-            refreshToken = null;
-            DIGAPIIsAuthenticated = false;
+            // The tokens of the last successful login, if any, are kept while this login is retried or if it is cancelled,
+            // replaced when it succeeds, and cleared only if it gives up (see the general catch below). The helper is shared
+            // by every service, and this login may be retried for as long as an outage lasts: the other callers go on using
+            // the last good tokens meanwhile, rather than finding the helper unauthenticated.
 
             // Store connection parameters for re-authentication.
             digAPIEndpoint = digApiEndpoint.TrimEnd('/');
             digAPIUsername = username;
             digAPIPassword = password;
 
-            ValidateTimeoutSeconds(requestTimeoutSeconds);
-            SetAsyncPolicyWrapForDIGAPICalls(requestTimeoutSeconds);
+            SetAsyncPolicyWrapForDIGAPICalls();
 
             try
             {
-                var pollyContext = DIGAPIResilienceHelper.CreateContextWithMethodName(MethodName);
+                var pollyContext = DIGAPIResilienceHelper.CreateContextForDIGAPICall(MethodName, httpClient.Timeout, cancellationToken);
 
-                await asyncDIGAPICallTimeoutAndRetryPolicyWrap!.ExecuteAsync(async ctx =>
+                // The caller's token reaches the retry policy, which stops retrying and ends its wait between attempts
+                // when it is cancelled, and the request itself. The Polly context carries it too, so that the retry policies
+                // log nothing once the caller has cancelled the login. The token the policy passes to the delegate is left
+                // unused, as before; the request's time limit is the HTTP client's timeout.
+                await asyncDIGAPICallTimeoutAndRetryPolicyWrap!.ExecuteAsync(async (ctx, _) =>
                 {
-                    await rateLimiter.WaitForPermitAsync(MethodName);
+                    await rateLimiter.WaitForPermitAsync(MethodName, cancellationToken);
 
                     var requestBody = new
                     {
@@ -128,9 +207,19 @@ namespace MyGeotabAPIAdapter.DIGAPI
 
                     var response = await httpClient.PostAsync(
                         $"{digAPIEndpoint}/authentication/authenticate",
-                        content);
+                        content,
+                        cancellationToken);
 
-                    var responseContent = await response.Content.ReadAsStringAsync();
+                    var responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
+
+                    // DIG answers 401 to credentials it can't authenticate. A 403 is treated the same way: the login is
+                    // forbidden, and repeating it unchanged won't help. Neither is retried (the policies exclude the
+                    // exception by type): logging in again and again with rejected credentials risks locking the account.
+                    if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    {
+                        throw new DIGLoginFailedException(LoginFailureCause.CredentialsRejected,
+                            new DIGConnectionException($"DIG API authentication failed with status [{(int)response.StatusCode}] ({response.StatusCode}): {NeutraliseStatusTokens(responseContent)}"));
+                    }
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -141,56 +230,132 @@ namespace MyGeotabAPIAdapter.DIGAPI
                         responseContent,
                         new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
 
-                    if (authResponse?.Data != null && authResponse.Data.Authenticated)
+                    // A success without a bearer token is not a usable login: it fails, and the last good tokens are kept.
+                    if (authResponse?.Data != null && authResponse.Data.Authenticated && !string.IsNullOrEmpty(authResponse.Data.BearerToken?.TokenString))
                     {
                         bearerToken = authResponse.Data.BearerToken;
                         refreshToken = authResponse.Data.RefreshToken;
                         DIGAPIIsAuthenticated = true;
+                        hasLoggedIn = true;
+
+                        // Any successful login ends the login-failed state. In practice that is the Orchestrator's, as the
+                        // others are refused while it lasts. Cleared after the tokens are in place, so that a caller that
+                        // finds it cleared also finds them.
+                        loginFailure = null;
                         logger.Info($"DIG API authentication successful. User: '{digAPIUsername}'.");
+                    }
+                    else if (authResponse?.Data != null && !authResponse.Data.Authenticated)
+                    {
+                        // DIG's specification documents a 401 for credentials it can't authenticate, not a success that
+                        // reports the login as not authenticated. Should one come, it is taken at its word, as rejected
+                        // credentials. A response without data at all is retried as before.
+                        var errorMessage = authResponse.HasErrors
+                            ? NeutraliseStatusTokens(string.Join(", ", authResponse.Error))
+                            : "the response reported the login as not authenticated";
+                        throw new DIGLoginFailedException(LoginFailureCause.CredentialsRejected,
+                            new DIGConnectionException($"DIG API authentication failed: {errorMessage}"));
                     }
                     else
                     {
                         var errorMessage = authResponse?.HasErrors == true
                             ? NeutraliseStatusTokens(string.Join(", ", authResponse.Error))
-                            : "Unknown authentication error";
+                            : authResponse?.Data?.Authenticated == true ? "the response carried no bearer token" : "Unknown authentication error";
                         throw new DIGConnectionException($"DIG API authentication failed: {errorMessage}");
                     }
-                }, pollyContext);
+                }, pollyContext, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller, not a loss of connectivity: let the cancellation through as it is. The last good
+                // tokens are kept, as other callers may still be using them.
+                throw;
             }
             catch (Exception exception)
             {
+                // The login has given up: its retry policy does not retry this failure. Whatever the cause, the helper is
+                // now in the login-failed state: the failure is recorded, for the back-off of the next login to be measured
+                // from, and every call fails at once with a DIGLoginFailedException until a direct login succeeds. A
+                // connectivity loss is retried inside the login, so it can't normally end up here; if it does, it counts as
+                // any other failure.
+                var cause = exception is DIGLoginFailedException { Cause: LoginFailureCause.CredentialsRejected }
+                    ? LoginFailureCause.CredentialsRejected
+                    : LoginFailureCause.Other;
+                var previousLoginFailure = loginFailure;
+
+                // Recorded BEFORE the tokens are cleared, so that a call that finds no tokens also finds the failure and
+                // throws a DIGLoginFailedException rather than an InvalidOperationException, which the services treat as fatal.
+                loginFailure = new LoginFailureInfo(cause, (previousLoginFailure?.ConsecutiveFailures ?? 0) + 1, DateTime.UtcNow);
+
+                // Only now is the authentication reset, so that the next data call fails at once instead of trying the last
+                // tokens.
                 bearerToken = null;
                 refreshToken = null;
                 DIGAPIIsAuthenticated = false;
 
-                if (exceptionHelper.ExceptionIsRelatedToDIGConnectivityLoss(exception))
-                {
-                    throw new DIGConnectionException("An exception occurred while attempting to authenticate with the DIG API.", exception);
-                }
-                else
+                if (exception is DIGLoginFailedException)
                 {
                     throw;
                 }
+                throw new DIGLoginFailedException(cause, exception);
             }
         }
 
         /// <summary>
-        /// Ensures that the DIG API is authenticated before making API calls.
+        /// Checks that the helper has a usable login before a DIG API call, and on each attempt within one, and returns the
+        /// bearer token to send. Each attempt reads the token through this method, right before building its request, so
+        /// that a login giving up during the call's retries stops the call rather than letting it send a request without a
+        /// token.
         /// </summary>
-        void EnsureAuthenticated()
+        /// <param name="isWithinAttempt"><c>true</c> when called inside an attempt, once the call has passed its entry check.</param>
+        /// <returns>The bearer token's string.</returns>
+        /// <exception cref="DIGLoginFailedException">The last login gave up; or a login has succeeded, but the token is no longer usable. The policies don't retry it.</exception>
+        /// <exception cref="InvalidOperationException">At entry, the helper has never had a usable login: <see cref="AuthenticateDIGAPIAsync(string, string, string, CancellationToken)"/> has not been called, or has not yet succeeded.</exception>
+        string EnsureCredentials(bool isWithinAttempt = false)
         {
-            if (!DIGAPIIsAuthenticated || bearerToken == null || string.IsNullOrEmpty(bearerToken.TokenString))
+            ThrowIfLoginFailed();
+
+            var token = bearerToken;
+            if (DIGAPIIsAuthenticated && token != null && !string.IsNullOrEmpty(token.TokenString))
             {
-                throw new InvalidOperationException($"DIG API is not authenticated. Authenticate using the {nameof(AuthenticateDIGAPIAsync)} method first.");
+                return token.TokenString;
             }
+
+            // A login that gives up records its failure before it clears the tokens, so a failure recorded since the first
+            // check is found here.
+            ThrowIfLoginFailed();
+
+            // Once a login has succeeded (always so within an attempt: the call got past its entry check), a token that is no
+            // longer usable means the login has been lost. That is not retried, as an InvalidOperationException would be,
+            // and the services wait for the next login rather than treating it as fatal.
+            if (isWithinAttempt || hasLoggedIn)
+            {
+                throw new DIGLoginFailedException(LoginFailureCause.Other);
+            }
+            throw new InvalidOperationException($"DIG API is not authenticated. Authenticate using the {nameof(AuthenticateDIGAPIAsync)} method first.");
+        }
+
+        /// <summary>
+        /// Reads the refresh token inside an attempt, after <see cref="EnsureCredentials"/>, for a call that sends it.
+        /// </summary>
+        /// <returns>The refresh token's string.</returns>
+        /// <exception cref="DIGLoginFailedException">The refresh token is no longer usable. The policies don't retry it.</exception>
+        string GetRefreshTokenWithinAttempt()
+        {
+            var token = refreshToken;
+            if (token == null || string.IsNullOrEmpty(token.TokenString))
+            {
+                throw new DIGLoginFailedException(LoginFailureCause.Other);
+            }
+            return token.TokenString;
         }
 
         /// <inheritdoc/>
-        public async Task RefreshTokensAsync(int requestTimeoutSeconds = DefaultTimeoutSeconds)
+        public async Task RefreshTokensAsync(CancellationToken cancellationToken = default)
         {
             const string MethodName = "RefreshToken";
 
-            EnsureAuthenticated();
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureCredentials();
 
             if (refreshToken == null || string.IsNullOrEmpty(refreshToken.TokenString))
             {
@@ -199,21 +364,31 @@ namespace MyGeotabAPIAdapter.DIGAPI
 
             logger.Debug("Refreshing DIG API tokens.");
 
-            ValidateTimeoutSeconds(requestTimeoutSeconds);
-            SetAsyncPolicyWrapForDIGAPICalls(requestTimeoutSeconds);
+            SetAsyncPolicyWrapForDIGAPICalls();
+
+            // Set when DIG answers the refresh as a success that carries neither a usable bearer token nor an error.
+            var refreshAnswerUnusable = false;
+
+            // The successes that reported an error so far, and the text of the last one. Once there are
+            // MaxRefreshErrorAnswers of them, the refresh fails below, after the retries.
+            var refreshErrorAnswers = 0;
+            string? lastRefreshError = null;
 
             try
             {
-                var pollyContext = DIGAPIResilienceHelper.CreateContextWithMethodName(MethodName);
+                var pollyContext = DIGAPIResilienceHelper.CreateContextForDIGAPICall(MethodName, httpClient.Timeout, cancellationToken);
 
-                await asyncDIGAPICallTimeoutAndRetryPolicyWrap!.ExecuteAsync(async ctx =>
+                // As for the login: the caller's token reaches the retry policy, the rate limiter, the request and the Polly
+                // context.
+                await asyncDIGAPICallTimeoutAndRetryPolicyWrap!.ExecuteAsync(async (ctx, _) =>
                 {
-                    await rateLimiter.WaitForPermitAsync(MethodName);
+                    await rateLimiter.WaitForPermitAsync(MethodName, cancellationToken);
 
+                    // The tokens are read now, on each attempt, not once before the retries: see EnsureCredentials.
                     var requestBody = new
                     {
-                        BearerToken = bearerToken!.TokenString,
-                        RefreshToken = refreshToken!.TokenString
+                        BearerToken = EnsureCredentials(isWithinAttempt: true),
+                        RefreshToken = GetRefreshTokenWithinAttempt()
                     };
 
                     var content = new StringContent(
@@ -223,9 +398,10 @@ namespace MyGeotabAPIAdapter.DIGAPI
 
                     var response = await httpClient.PostAsync(
                         $"{digAPIEndpoint}/authentication/refresh-token",
-                        content);
+                        content,
+                        cancellationToken);
 
-                    var responseContent = await response.Content.ReadAsStringAsync();
+                    var responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -241,20 +417,47 @@ namespace MyGeotabAPIAdapter.DIGAPI
                         responseContent,
                         new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
 
-                    if (refreshResponse?.Data != null && refreshResponse.Data.BearerToken != null)
+                    // Only a bearer token with a token string makes a usable refresh. Installed, an empty one would fail every
+                    // data call after it.
+                    if (refreshResponse?.Data != null && !string.IsNullOrEmpty(refreshResponse.Data.BearerToken?.TokenString))
                     {
                         bearerToken = refreshResponse.Data.BearerToken;
                         refreshToken = refreshResponse.Data.RefreshToken;
+                        refreshAnswerUnusable = false;
                         logger.Info("DIG API tokens refreshed successfully.");
+                    }
+                    else if (refreshResponse?.HasErrors == true)
+                    {
+                        // An error DIG reports in a success: retried, in case it passes, but only until MaxRefreshErrorAnswers
+                        // such answers have come. The caller holds the re-authentication lock, so every DIG call that needs a
+                        // new token, and the Orchestrator's own login, waits for this refresh: retried without end, it would
+                        // stall them all. The last one fails below, after the retries, so that the caller logs in again.
+                        lastRefreshError = NeutraliseStatusTokens(string.Join(", ", refreshResponse.Error));
+                        if (++refreshErrorAnswers >= MaxRefreshErrorAnswers)
+                        {
+                            return;
+                        }
+                        throw new DIGConnectionException($"DIG API token refresh failed: {lastRefreshError}");
                     }
                     else
                     {
-                        var errorMessage = refreshResponse?.HasErrors == true
-                            ? NeutraliseStatusTokens(string.Join(", ", refreshResponse.Error))
-                            : "Unknown refresh error";
-                        throw new DIGConnectionException($"DIG API token refresh failed: {errorMessage}");
+                        // A success with neither a usable bearer token nor an error: not retried, since DIG may give the same
+                        // answer to every refresh. It fails below, after the retries, so that the caller logs in again.
+                        refreshAnswerUnusable = true;
                     }
-                }, pollyContext);
+                }, pollyContext, cancellationToken);
+
+                if (refreshAnswerUnusable)
+                {
+                    // The last good tokens are kept. ReauthenticateAsync falls back to a full login, as for a rejected refresh
+                    // token.
+                    throw new DIGConnectionException("DIG API token refresh failed: the response carried no bearer token.");
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller, not a loss of connectivity: let the cancellation through as it is.
+                throw;
             }
             catch (Exception exception)
             {
@@ -264,32 +467,41 @@ namespace MyGeotabAPIAdapter.DIGAPI
                 }
                 throw;
             }
+
+            if (refreshErrorAnswers >= MaxRefreshErrorAnswers)
+            {
+                // As for an answer with no bearer token: the last good tokens are kept, and ReauthenticateAsync falls back to a
+                // full login. Thrown here, after the catches, so that DIG's error text, which this message carries for the
+                // log, is never classified as a loss of connectivity (it may say "Service is unavailable"), which would
+                // replace the message with a generic one.
+                throw new DIGConnectionException($"DIG API token refresh failed: DIG answered {refreshErrorAnswers} refresh attempts as successful but reported an error, the last one: {lastRefreshError}");
+            }
         }
 
         /// <inheritdoc/>
-        public async Task RevokeTokensAsync(int requestTimeoutSeconds = DefaultTimeoutSeconds)
+        public async Task RevokeTokensAsync()
         {
             const string MethodName = "RevokeToken";
 
-            EnsureAuthenticated();
+            EnsureCredentials();
 
             logger.Debug("Revoking DIG API tokens.");
 
-            ValidateTimeoutSeconds(requestTimeoutSeconds);
-            SetAsyncPolicyWrapForDIGAPICalls(requestTimeoutSeconds);
+            SetAsyncPolicyWrapForDIGAPICalls();
 
             try
             {
-                var pollyContext = DIGAPIResilienceHelper.CreateContextWithMethodName(MethodName);
+                var pollyContext = DIGAPIResilienceHelper.CreateContextForDIGAPICall(MethodName, httpClient.Timeout);
 
                 await asyncDIGAPICallTimeoutAndRetryPolicyWrap!.ExecuteAsync(async ctx =>
                 {
                     await rateLimiter.WaitForPermitAsync(MethodName);
 
+                    // The tokens are read now, on each attempt, not once before the retries: see EnsureCredentials.
                     var requestBody = new
                     {
-                        BearerToken = bearerToken!.TokenString,
-                        RefreshToken = refreshToken!.TokenString
+                        BearerToken = EnsureCredentials(isWithinAttempt: true),
+                        RefreshToken = GetRefreshTokenWithinAttempt()
                     };
 
                     var content = new StringContent(
@@ -324,7 +536,7 @@ namespace MyGeotabAPIAdapter.DIGAPI
         }
 
         /// <inheritdoc/>
-        public async Task<PostRecordsResult> PostRecordsAsync(IList<object> records, int requestTimeoutSeconds = DefaultTimeoutSeconds)
+        public async Task<PostRecordsResult> PostRecordsAsync(IList<object> records, CancellationToken cancellationToken = default, CancellationToken requestCancellationToken = default)
         {
             const string MethodName = "PostRecords";
 
@@ -346,21 +558,36 @@ namespace MyGeotabAPIAdapter.DIGAPI
 
             logger.Debug($"Posting {records.Count} record(s) to DIG API.");
 
-            EnsureAuthenticated();
-            ValidateTimeoutSeconds(requestTimeoutSeconds);
-            SetAsyncPolicyWrapForDIGAPICallsWithReauthentication(requestTimeoutSeconds);
-            await EnsureBearerTokenFreshAsync();
+            // A caller that has already been cancelled gets its cancellation, not the exception of a helper without a usable
+            // login: an InvalidOperationException before its first login succeeds, or a DIGLoginFailedException after a login
+            // gave up.
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureCredentials();
+            SetAsyncPolicyWrapForDIGAPICallsWithReauthentication();
+            await EnsureBearerTokenFreshAsync(cancellationToken);
 
             PostRecordsResult? result = null;
             var stopwatch = Stopwatch.StartNew();
 
+            // The retry policy observes both tokens, so that a request cancelled on its own ends the call instead of
+            // being retried.
+            using var pollyCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, requestCancellationToken);
+
             try
             {
-                var pollyContext = DIGAPIResilienceHelper.CreateContextWithMethodName(MethodName);
+                var pollyContext = DIGAPIResilienceHelper.CreateContextForDIGAPICall(MethodName, httpClient.Timeout, cancellationToken);
 
-                await asyncDIGAPICallWithReauthPolicyWrap!.ExecuteAsync(async ctx =>
+                // The caller's cancellationToken ends the retry policy's waits, any further attempt, the rate limiter's wait
+                // and a re-authentication; the request itself takes only the requestCancellationToken, so that a request
+                // already on the wire can be let finish. The token the policy passes to the delegate is left unused, as
+                // before; the request's time limit is the HTTP client's timeout.
+                await asyncDIGAPICallWithReauthPolicyWrap!.ExecuteAsync(async (ctx, _) =>
                 {
-                    await rateLimiter.WaitForPermitAsync(MethodName);
+                    await rateLimiter.WaitForPermitAsync(MethodName, cancellationToken);
+
+                    // Read on each attempt, right before the request is built: a login may have given up during an earlier
+                    // attempt's retry wait (see EnsureCredentials).
+                    var currentBearerToken = EnsureCredentials(isWithinAttempt: true);
 
                     var content = new StringContent(
                         JsonSerializer.Serialize(records),
@@ -371,21 +598,21 @@ namespace MyGeotabAPIAdapter.DIGAPI
                     {
                         Content = content
                     };
-                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken!.TokenString);
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", currentBearerToken);
 
-                    var response = await httpClient.SendAsync(request);
-                    var responseContent = await response.Content.ReadAsStringAsync();
+                    var response = await httpClient.SendAsync(request, requestCancellationToken);
+                    var responseContent = await response.Content.ReadAsStringAsync(requestCancellationToken);
 
                     if (response.IsSuccessStatusCode)
                     {
-                        var apiResponse = JsonSerializer.Deserialize<DIGAPIResponse<Guid>>(
-                            responseContent,
-                            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                        // Returns only DIG's answer, carrying a tracking id. Any other body throws a retryable exception,
+                        // except one labelled JSON that won't parse (JsonException): see DeserializeSuccessResponse.
+                        var apiResponse = DeserializeSuccessResponse<DIGAPIResponse<Guid>>(MethodName, response, responseContent, answer => answer.Data != Guid.Empty, cancellationToken);
 
                         result = new PostRecordsResult
                         {
                             IsSuccess = true,
-                            TrackingId = apiResponse?.Data
+                            TrackingId = apiResponse.Data
                         };
 
                         logger.Debug($"Successfully posted {records.Count} record(s). TrackingId: {result.TrackingId}");
@@ -426,11 +653,26 @@ namespace MyGeotabAPIAdapter.DIGAPI
                         // match on "401"/"403"/"429", whereas {response.StatusCode} renders the enum name (e.g. "Unauthorized").
                         throw new Exception($"DIG API returned [{statusCode}] ({response.StatusCode}): {errorDetail}");
                     }
-                }, pollyContext);
+                }, pollyContext, pollyCancellationTokenSource.Token);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || requestCancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller (the adapter is stopping): neither a loss of connectivity nor a failed post. Let the
+                // cancellation through as it is, so that the caller keeps the records queued rather than recording them as
+                // failed.
+                throw;
             }
             catch (Exception exception)
             {
                 stopwatch.Stop();
+
+                // A DIGConnectionException - in practice a DIGLoginFailedException, when the re-login this call started gave
+                // up or the helper has no usable login - says nothing about the records. Let it through as it is, so that the
+                // caller keeps them queued, rather than returning a failure, which moves them to the fail tables.
+                if (exception is DIGConnectionException)
+                {
+                    throw;
+                }
 
                 if (exceptionHelper.ExceptionIsRelatedToDIGConnectivityLoss(exception))
                 {
@@ -471,7 +713,7 @@ namespace MyGeotabAPIAdapter.DIGAPI
         }
 
         /// <inheritdoc/>
-        public async Task<GetInvalidRecordsResult> GetInvalidRecordsAsync(int? nextResultKey = null, int numberOfResults = 1000, int requestTimeoutSeconds = DefaultTimeoutSeconds)
+        public async Task<GetInvalidRecordsResult> GetInvalidRecordsAsync(long? nextResultKey = null, int numberOfResults = 1000, CancellationToken cancellationToken = default, CancellationToken requestCancellationToken = default)
         {
             const string MethodName = "GetInvalidRecords";
 
@@ -482,21 +724,27 @@ namespace MyGeotabAPIAdapter.DIGAPI
 
             logger.Debug($"Retrieving invalid records from DIG API (NextResultKey: {nextResultKey?.ToString() ?? "null"}, NumberOfResults: {numberOfResults}).");
 
-            EnsureAuthenticated();
-            ValidateTimeoutSeconds(requestTimeoutSeconds);
-            SetAsyncPolicyWrapForDIGAPICallsWithReauthentication(requestTimeoutSeconds);
-            await EnsureBearerTokenFreshAsync();
+            // As in PostRecordsAsync: a caller that has already been cancelled gets its cancellation first.
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureCredentials();
+            SetAsyncPolicyWrapForDIGAPICallsWithReauthentication();
+            await EnsureBearerTokenFreshAsync(cancellationToken);
 
             GetInvalidRecordsResult? result = null;
             var stopwatch = Stopwatch.StartNew();
 
+            // The retry policy observes both tokens, so that a request cancelled on its own ends the call instead of
+            // being retried.
+            using var pollyCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, requestCancellationToken);
+
             try
             {
-                var pollyContext = DIGAPIResilienceHelper.CreateContextWithMethodName(MethodName);
+                var pollyContext = DIGAPIResilienceHelper.CreateContextForDIGAPICall(MethodName, httpClient.Timeout, cancellationToken);
 
-                await asyncDIGAPICallWithReauthPolicyWrap!.ExecuteAsync(async ctx =>
+                // The tokens are used as in PostRecordsAsync.
+                await asyncDIGAPICallWithReauthPolicyWrap!.ExecuteAsync(async (ctx, _) =>
                 {
-                    await rateLimiter.WaitForPermitAsync(MethodName);
+                    await rateLimiter.WaitForPermitAsync(MethodName, cancellationToken);
 
                     // Build query string
                     var queryParams = new List<string>
@@ -509,46 +757,32 @@ namespace MyGeotabAPIAdapter.DIGAPI
                     }
                     var queryString = string.Join("&", queryParams);
 
-                    var request = new HttpRequestMessage(HttpMethod.Get, $"{digAPIEndpoint}/invalidrecords?{queryString}");
-                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken!.TokenString);
+                    // Read on each attempt, as in PostRecordsAsync.
+                    var currentBearerToken = EnsureCredentials(isWithinAttempt: true);
 
-                    var response = await httpClient.SendAsync(request);
-                    var responseContent = await response.Content.ReadAsStringAsync();
+                    var request = new HttpRequestMessage(HttpMethod.Get, $"{digAPIEndpoint}/invalidrecords?{queryString}");
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", currentBearerToken);
+
+                    var response = await httpClient.SendAsync(request, requestCancellationToken);
+                    var responseContent = await response.Content.ReadAsStringAsync(requestCancellationToken);
 
                     if (response.IsSuccessStatusCode)
                     {
-                        var apiResponse = JsonSerializer.Deserialize<DIGAPIResponse<DIGInvalidRecordsResponseData>>(
-                            responseContent,
-                            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                        // As in PostRecordsAsync: the answer returned carries invalid record data.
+                        var apiResponse = DeserializeSuccessResponse<DIGAPIResponse<DIGInvalidRecordsResponseData>>(MethodName, response, responseContent, answer => answer.Data != null, cancellationToken);
+                        var data = apiResponse.Data!;
 
-                        if (apiResponse?.Data != null)
+                        result = new GetInvalidRecordsResult
                         {
-                            result = new GetInvalidRecordsResult
-                            {
-                                IsSuccess = true,
-                                NextResultKey = apiResponse.Data.NextResultKey,
-                                CurrentResultKey = apiResponse.Data.CurrentResultKey,
-                                TotalNumberOfInvalidRecords = apiResponse.Data.TotalNumberOfInvalidRecords,
-                                CurrentNumberOfInvalidRecords = apiResponse.Data.CurrentNumberOfInvalidRecords,
-                                InvalidRecords = apiResponse.Data.InvalidRecords ?? new List<DIGInvalidRecord>()
-                            };
+                            IsSuccess = true,
+                            NextResultKey = data.NextResultKey,
+                            CurrentResultKey = data.CurrentResultKey,
+                            TotalNumberOfInvalidRecords = data.TotalNumberOfInvalidRecords,
+                            CurrentNumberOfInvalidRecords = data.CurrentNumberOfInvalidRecords,
+                            InvalidRecords = data.InvalidRecords ?? new List<DIGInvalidRecord>()
+                        };
 
-                            logger.Debug($"Successfully retrieved {result.CurrentNumberOfInvalidRecords} invalid record(s) from DIG API. Total available: {result.TotalNumberOfInvalidRecords}");
-                        }
-                        else
-                        {
-                            result = new GetInvalidRecordsResult
-                            {
-                                IsSuccess = true,
-                                NextResultKey = null,
-                                CurrentResultKey = nextResultKey,
-                                TotalNumberOfInvalidRecords = 0,
-                                CurrentNumberOfInvalidRecords = 0,
-                                InvalidRecords = new List<DIGInvalidRecord>()
-                            };
-
-                            logger.Debug("DIG API returned success but no data in response.");
-                        }
+                        logger.Debug($"Successfully retrieved {result.CurrentNumberOfInvalidRecords} invalid record(s) from DIG API. Total available: {result.TotalNumberOfInvalidRecords}");
                     }
                     else
                     {
@@ -590,11 +824,23 @@ namespace MyGeotabAPIAdapter.DIGAPI
                         // match on "401"/"403"/"429", whereas {response.StatusCode} renders the enum name (e.g. "Unauthorized").
                         throw new Exception($"DIG API returned [{statusCode}] ({response.StatusCode}): {errorDetail}");
                     }
-                }, pollyContext);
+                }, pollyContext, pollyCancellationTokenSource.Token);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || requestCancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller (the adapter is stopping): neither a loss of connectivity nor a failed retrieval.
+                throw;
             }
             catch (Exception exception)
             {
                 stopwatch.Stop();
+
+                // As in PostRecordsAsync: a DIGConnectionException (in practice a DIGLoginFailedException) is let through
+                // rather than returned as a failure.
+                if (exception is DIGConnectionException)
+                {
+                    throw;
+                }
 
                 if (exceptionHelper.ExceptionIsRelatedToDIGConnectivityLoss(exception))
                 {
@@ -660,8 +906,11 @@ namespace MyGeotabAPIAdapter.DIGAPI
         /// <para>
         /// The body is NOT guaranteed to be JSON: an intervening gateway or load balancer may answer a 5xx with its
         /// own HTML error page. Deserializing such a body throws a <see cref="JsonException"/>, and because the
-        /// general retry policy deliberately excludes <see cref="JsonException"/> (a malformed <i>successful</i>
-        /// response is not worth retrying) that exception reaches no policy at all — the call is abandoned without a
+        /// general retry policy deliberately excludes <see cref="JsonException"/> (a <i>successful</i> response
+        /// labelled JSON that won't parse is a malformed DIG answer and not worth retrying; for the two data calls, a
+        /// successful response that is not labelled JSON never gets that far, see <see cref="DeserializeSuccessResponse{T}"/>,
+        /// while the login and the token refresh still parse any successful body and fail on one that isn't JSON) that exception
+        /// reaches no policy at all — the call is abandoned without a
         /// single retry and the caller discards the payload. Callers therefore MUST route error bodies through this
         /// method rather than deserializing them directly, so that the numeric-status-code exception the resilience
         /// predicates match on is the exception that actually gets thrown.
@@ -800,10 +1049,7 @@ namespace MyGeotabAPIAdapter.DIGAPI
                 return EmptyErrorBodyPlaceholder;
             }
 
-            var trimmed = responseContent.Trim();
-            rawErrorBody = trimmed.Length <= MaxRawErrorBodyLength
-                ? trimmed
-                : $"{trimmed[..MaxRawErrorBodyLength]}... (truncated; {trimmed.Length} characters total)";
+            rawErrorBody = TrimAndTruncateBodyForLog(responseContent);
 
             // Every value this method can return is a FIXED string carrying no digits - this one, the two
             // bodyKind labels, and EmptyErrorBodyPlaceholder. That is the invariant, and it is what keeps
@@ -812,11 +1058,137 @@ namespace MyGeotabAPIAdapter.DIGAPI
         }
 
         /// <summary>
+        /// Trims a response body and truncates it to <see cref="MaxRawErrorBodyLength"/> characters, for a log line.
+        /// </summary>
+        /// <param name="responseContent">The raw response body, which must not be blank.</param>
+        /// <returns>The trimmed body, truncated with a note of its full length if it was longer.</returns>
+        static string TrimAndTruncateBodyForLog(string responseContent)
+        {
+            var trimmed = responseContent.Trim();
+            return trimmed.Length <= MaxRawErrorBodyLength
+                ? trimmed
+                : $"{trimmed[..MaxRawErrorBodyLength]}... (truncated; {trimmed.Length} characters total)";
+        }
+
+        /// <summary>
+        /// Indicates whether a media type labels a JSON body: <c>application/json</c>, <c>text/json</c>, or any type with
+        /// the <c>+json</c> structured syntax suffix (such as <c>application/problem+json</c>), in any letter case.
+        /// </summary>
+        /// <param name="mediaType">The media type, without parameters.</param>
+        static bool IsJsonMediaType(string mediaType)
+        {
+            return mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase)
+                || mediaType.Equals("text/json", StringComparison.OrdinalIgnoreCase)
+                || mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Deserializes the body of a successful (2xx) answer to a data call (a record post or an invalid record retrieval),
+        /// or throws a retryable exception if the answer did not come from the DIG API.
+        /// <para>
+        /// DIG answers in JSON, labelled <c>application/json</c>, and its successful answer carries what the call asked for: a
+        /// post's tracking id, or a page of invalid record data (<paramref name="isDigAnswer"/>). A successful answer without
+        /// it comes from something in between, such as a proxy's or gateway's page, so the request almost certainly did not
+        /// reach DIG. Reporting it as a failure would move the records to the fail tables, and reporting it as a success would
+        /// take them off the queue with nothing to show that DIG has them. It is retried instead, with the same back-off as a
+        /// timeout. The <c>Content-Type</c> header, compared without its parameters and in any letter case, decides how a body
+        /// that won't parse is treated, and whether DIG's answer under another content type is used with a warning:
+        /// </para>
+        /// <list type="bullet">
+        /// <item>A JSON media type (see <see cref="IsJsonMediaType"/>): the body is deserialized. A body that won't parse
+        /// (not JSON, an empty body, or a value of the wrong type, such as a post's <c>data</c> that is <c>null</c> or not a
+        /// GUID) throws <see cref="JsonException"/>, which no retry policy handles: a malformed DIG answer would only be
+        /// repeated, so the call fails. A body that parses but is not DIG's answer (<c>{}</c>, <c>null</c>, other JSON, a
+        /// post's empty tracking id, invalid records' <c>data</c> missing or <c>null</c>) is retried.</item>
+        /// <item>Any other media type, no <c>Content-Type</c> header, or one that can't be read: if the body is DIG's answer it
+        /// is used, with a warning: retrying it would post records DIG has already accepted, again and again, if DIG or
+        /// something on the way ever labelled its answers differently. Any other body (a page, an empty body, other JSON) is
+        /// not from DIG, and the call is retried.</item>
+        /// </list>
+        /// </summary>
+        /// <remarks>
+        /// The exception's message holds only fixed text and the numeric status code. The content type and the body are
+        /// upstream text, which the resilience predicates must never see (see <see cref="ExtractErrorDetail"/>): they go to
+        /// the log line written here instead.
+        /// </remarks>
+        /// <typeparam name="T">The type of the response body.</typeparam>
+        /// <param name="methodName">The name of the DIG API method, for the log line.</param>
+        /// <param name="response">The successful response.</param>
+        /// <param name="responseContent">The response's body.</param>
+        /// <param name="isDigAnswer">Whether a deserialized body is DIG's answer to this call, carrying what it asked for.</param>
+        /// <param name="cancellationToken">The caller's token: once it is cancelled, the call is not retried, and the log line
+        /// says so.</param>
+        /// <returns>The deserialized body: DIG's answer, for which <paramref name="isDigAnswer"/> holds.</returns>
+        T DeserializeSuccessResponse<T>(string methodName, HttpResponseMessage response, string responseContent, Func<T, bool> isDigAnswer, CancellationToken cancellationToken) where T : class
+        {
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            var jsonSerializerOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+            var isLabelledJson = !string.IsNullOrWhiteSpace(mediaType) && IsJsonMediaType(mediaType);
+
+            // The typed header is null both when there is none and when it can't be parsed, so the log lines read the header
+            // as it was sent.
+            var contentTypeForLog = response.Content.Headers.NonValidated.TryGetValues("Content-Type", out var contentTypeValues)
+                ? $"content type '{contentTypeValues}'"
+                : "no content type";
+
+            T? parsed = null;
+            if (isLabelledJson)
+            {
+                // Throws JsonException for a body that won't parse: see the summary.
+                parsed = JsonSerializer.Deserialize<T>(responseContent, jsonSerializerOptions);
+                if (parsed != null && isDigAnswer(parsed))
+                {
+                    return parsed;
+                }
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(responseContent))
+                {
+                    try
+                    {
+                        parsed = JsonSerializer.Deserialize<T>(responseContent, jsonSerializerOptions);
+                    }
+                    catch (JsonException)
+                    {
+                        // Not JSON: not DIG's answer.
+                    }
+                }
+
+                if (parsed != null && isDigAnswer(parsed))
+                {
+                    logger.Warn($"DIG API {methodName} received the DIG API's answer with {contentTypeForLog}, not a JSON content type. The answer is used.");
+                    return parsed;
+                }
+            }
+
+            // A FIXED string carrying no digits, as for DescribeUnusableErrorBody: it goes into the thrown message.
+            var reason = isLabelledJson
+                ? "a JSON content type and a body that is not a DIG API answer"
+                : string.IsNullOrWhiteSpace(mediaType)
+                    ? "no usable content type and a body that is not a DIG API answer"
+                    : "a content type that is not JSON and a body that is not a DIG API answer";
+
+            var statusCode = (int)response.StatusCode;
+            var bodyForLog = string.IsNullOrWhiteSpace(responseContent)
+                ? "no body"
+                : $"a body of {responseContent.Trim().Length} characters: {TrimAndTruncateBodyForLog(responseContent)}";
+            var outcome = cancellationToken.IsCancellationRequested
+                ? "The adapter is stopping, so the request is not retried."
+                : "The request is retried.";
+            logger.Warn($"DIG API {methodName} received a successful response that did not come from the DIG API. {outcome} HTTP {statusCode} ({response.StatusCode}), {contentTypeForLog}, {bodyForLog}");
+
+            throw new Exception($"DIG API returned [{statusCode}] ({response.StatusCode}) with {reason}: the response did not come from the DIG API; see log for content");
+        }
+
+        /// <summary>
         /// Proactively re-authenticates ahead of bearer-token expiry when the token is within
         /// <see cref="ProactiveTokenRefreshBuffer"/> of expiring. Best-effort: any failure is logged and swallowed so
-        /// the reactive 401/403 re-authentication retry policy can still recover on the subsequent API call.
+        /// the reactive 401/403 re-authentication retry policy can still recover on the subsequent API call. A cancellation
+        /// by the caller is not a failure, and is let through.
         /// </summary>
-        async Task EnsureBearerTokenFreshAsync()
+        /// <param name="cancellationToken">Ends the re-authentication, including its retries and the waits between them; used when the adapter stops.</param>
+        async Task EnsureBearerTokenFreshAsync(CancellationToken cancellationToken)
         {
             var token = bearerToken;
             if (!ShouldProactivelyRefreshBearerToken(token, ProactiveTokenRefreshBuffer))
@@ -827,24 +1199,47 @@ namespace MyGeotabAPIAdapter.DIGAPI
             logger.Info($"DIG bearer token expires in {token!.TimeUntilExpiry.TotalSeconds:F0}s; re-authenticating ahead of expiry.");
             try
             {
-                await ReauthenticateAsync();
+                await ReauthenticateAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (DIGLoginFailedException)
+            {
+                // The re-login gave up, or was refused because an earlier one had: there is no backstop to fall back on, so
+                // the call ends here rather than logging that one remains.
+                throw;
             }
             catch (Exception exception)
             {
                 logger.Warn($"Proactive DIG token refresh failed; the reactive 401/403 re-authentication retry policy remains as a backstop. Error: {exception.Message}");
             }
+
+            // If the re-login gave up, it cleared the tokens: the call must not go on to send its request without one, which
+            // its retry policy would then retry for good. This throws a DIGLoginFailedException in that case: the call has
+            // passed its entry check, so a login has succeeded.
+            EnsureCredentials(isWithinAttempt: true);
         }
 
         /// <summary>
         /// Re-authenticates with the DIG API using stored credentials.
         /// </summary>
-        async Task ReauthenticateAsync()
+        /// <param name="cancellationToken">Ends the wait for another thread's re-authentication, the token refresh and the login, including their retries; used when the adapter stops.</param>
+        async Task ReauthenticateAsync(CancellationToken cancellationToken)
         {
             long generationAtEntry = Interlocked.Read(ref digSessionGeneration);
 
-            await reauthenticationLock.WaitAsync();
+            // After a login has given up, only the Orchestrator logs in again, at the pace of its back-off. A data call that
+            // gets a 401 meanwhile, for a request it sent before the failure, gets this instead of a login of its own.
+            ThrowIfLoginFailed();
+
+            await reauthenticationLock.WaitAsync(cancellationToken);
             try
             {
+                // Checked again: the login another caller ran while this one waited for the lock may have given up.
+                ThrowIfLoginFailed();
+
                 if (Interlocked.Read(ref digSessionGeneration) != generationAtEntry)
                 {
                     logger.Debug("Re-authentication skipped - another thread already re-authenticated.");
@@ -862,9 +1257,15 @@ namespace MyGeotabAPIAdapter.DIGAPI
                     logger.Info("Refreshing DIG API tokens due to bearer token expiry.");
                     try
                     {
-                        await RefreshTokensAsync();
+                        await RefreshTokensAsync(cancellationToken: cancellationToken);
                         Interlocked.Increment(ref digSessionGeneration);
                         return;
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        // A cancelled refresh is not a failed one: the full login below would throw away a refresh token
+                        // that may still be good.
+                        throw;
                     }
                     catch (Exception ex)
                     {
@@ -873,7 +1274,7 @@ namespace MyGeotabAPIAdapter.DIGAPI
                 }
 
                 logger.Info("Re-authenticating with DIG API.");
-                await AuthenticateDIGAPIAsync(digAPIEndpoint, digAPIUsername, digAPIPassword);
+                await AuthenticateDIGAPIAsync(digAPIEndpoint, digAPIUsername, digAPIPassword, isDirectLogin: false, cancellationToken);
                 Interlocked.Increment(ref digSessionGeneration);
             }
             finally
@@ -883,38 +1284,37 @@ namespace MyGeotabAPIAdapter.DIGAPI
         }
 
         /// <summary>
-        /// Sets the async policy wrap for DIG API calls (without re-authentication).
+        /// Throws a <see cref="DIGLoginFailedException"/> if the last login gave up.
         /// </summary>
-        void SetAsyncPolicyWrapForDIGAPICalls(int timeoutSeconds)
+        void ThrowIfLoginFailed()
+        {
+            var lastLoginFailure = loginFailure;
+            if (lastLoginFailure != null)
+            {
+                throw new DIGLoginFailedException(lastLoginFailure.Cause);
+            }
+        }
+
+        /// <summary>
+        /// Sets the async policy wrap for DIG API calls (without re-authentication). The policies do not limit the duration of an attempt: each request is bounded by the HTTP client's timeout, which the call passes to the policies, for logging, in the Polly context created by <see cref="DIGAPIResilienceHelper.CreateContextForDIGAPICall(string, TimeSpan, CancellationToken)"/>.
+        /// </summary>
+        void SetAsyncPolicyWrapForDIGAPICalls()
         {
             asyncDIGAPICallTimeoutAndRetryPolicyWrap ??= DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(
-                timeoutSeconds,
                 (DIGExceptionHelper)exceptionHelper,
                 logger);
         }
 
         /// <summary>
-        /// Sets the async policy wrap for DIG API calls with automatic re-authentication on token expiry.
+        /// Sets the async policy wrap for DIG API calls with automatic re-authentication on token expiry. As for <see cref="SetAsyncPolicyWrapForDIGAPICalls"/>, each request is bounded by the HTTP client's timeout.
         /// </summary>
-        void SetAsyncPolicyWrapForDIGAPICallsWithReauthentication(int timeoutSeconds)
+        void SetAsyncPolicyWrapForDIGAPICallsWithReauthentication()
         {
             asyncDIGAPICallWithReauthPolicyWrap ??= DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICallsWithReauthentication<Exception>(
-                timeoutSeconds,
                 (DIGExceptionHelper)exceptionHelper,
                 logger,
                 ReauthenticateAsync,
                 rateLimiter);
-        }
-
-        /// <summary>
-        /// Validates that the timeout value meets the minimum requirement.
-        /// </summary>
-        static void ValidateTimeoutSeconds(int timeoutSeconds)
-        {
-            if (timeoutSeconds < MinTimeoutSeconds)
-            {
-                throw new ArgumentException($"The supplied timeout value of {timeoutSeconds} seconds is lower than the minimum allowed timeout value of {MinTimeoutSeconds} seconds.");
-            }
         }
     }
 }

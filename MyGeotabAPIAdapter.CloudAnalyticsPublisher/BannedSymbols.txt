@@ -1,0 +1,46 @@
+P:System.DateTime.Now;Read the clock through the injected TimeProvider.
+P:System.DateTime.UtcNow;Read the clock through the injected TimeProvider.
+P:System.DateTime.Today;Read the clock through the injected TimeProvider.
+P:System.DateTimeOffset.Now;Read the clock through the injected TimeProvider.
+P:System.DateTimeOffset.UtcNow;Read the clock through the injected TimeProvider.
+P:System.Environment.TickCount;Measure durations with TimeProvider.GetTimestamp and GetElapsedTime.
+P:System.Environment.TickCount64;Measure durations with TimeProvider.GetTimestamp and GetElapsedTime.
+M:System.DateTime.ToLocalTime;Database times are UTC: mark them with DateTime.SpecifyKind, never convert them.
+M:System.DateTime.ToUniversalTime;Database times are UTC: mark them with DateTime.SpecifyKind, never convert them.
+M:System.DateTimeOffset.ToLocalTime;The publisher works in UTC only.
+M:System.DateTimeOffset.ToUniversalTime;The publisher works in UTC only.
+P:System.DateTimeOffset.LocalDateTime;The publisher works in UTC only.
+P:System.TimeZoneInfo.Local;The publisher works in UTC only.
+M:System.TimeZoneInfo.ConvertTimeToUtc(System.DateTime);It applies the local zone to an Unspecified value: mark database times with DateTime.SpecifyKind instead.
+M:System.DateTimeOffset.#ctor(System.DateTime);It applies the local offset to an Unspecified value: use the constructor that names the offset.
+M:System.DateTimeOffset.op_Implicit(System.DateTime)~System.DateTimeOffset;It applies the local offset to an Unspecified value: use the constructor that names the offset.
+M:System.Threading.Tasks.Task.Delay(System.Int32);Wait with Task.Delay(TimeSpan, TimeProvider, CancellationToken).
+M:System.Threading.Tasks.Task.Delay(System.TimeSpan);Wait with Task.Delay(TimeSpan, TimeProvider, CancellationToken).
+M:System.Threading.Tasks.Task.Delay(System.Int32,System.Threading.CancellationToken);Wait with Task.Delay(TimeSpan, TimeProvider, CancellationToken).
+M:System.Threading.Tasks.Task.Delay(System.TimeSpan,System.Threading.CancellationToken);Wait with Task.Delay(TimeSpan, TimeProvider, CancellationToken).
+M:System.Threading.Tasks.Task.WaitAsync(System.TimeSpan);Use the WaitAsync overload that takes a TimeProvider.
+M:System.Threading.Tasks.Task.WaitAsync(System.TimeSpan,System.Threading.CancellationToken);Use the WaitAsync overload that takes a TimeProvider.
+M:System.Threading.Tasks.Task`1.WaitAsync(System.TimeSpan);Use the WaitAsync overload that takes a TimeProvider.
+M:System.Threading.Tasks.Task`1.WaitAsync(System.TimeSpan,System.Threading.CancellationToken);Use the WaitAsync overload that takes a TimeProvider.
+M:System.Threading.CancellationTokenSource.#ctor(System.Int32);Use new CancellationTokenSource(TimeSpan, TimeProvider).
+M:System.Threading.CancellationTokenSource.#ctor(System.TimeSpan);Use new CancellationTokenSource(TimeSpan, TimeProvider).
+M:System.Threading.CancellationTokenSource.CancelAfter(System.Int32);Use new CancellationTokenSource(TimeSpan, TimeProvider).
+M:System.Threading.CancellationTokenSource.CancelAfter(System.TimeSpan);Use new CancellationTokenSource(TimeSpan, TimeProvider).
+M:System.Threading.PeriodicTimer.#ctor(System.TimeSpan);Use new PeriodicTimer(TimeSpan, TimeProvider).
+M:System.Threading.Thread.Sleep(System.Int32);Wait with Task.Delay(TimeSpan, TimeProvider, CancellationToken).
+M:System.Threading.Thread.Sleep(System.TimeSpan);Wait with Task.Delay(TimeSpan, TimeProvider, CancellationToken).
+T:System.Threading.Timer;Use TimeProvider.CreateTimer.
+T:System.Timers.Timer;Use TimeProvider.CreateTimer.
+T:System.Diagnostics.Stopwatch;Measure durations with TimeProvider.GetTimestamp and GetElapsedTime.
+M:Amazon.S3.AmazonS3Client.#ctor;Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(Amazon.RegionEndpoint);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(Amazon.S3.AmazonS3Config);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(Amazon.Runtime.AWSCredentials);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(Amazon.Runtime.AWSCredentials,Amazon.RegionEndpoint);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(Amazon.Runtime.AWSCredentials,Amazon.S3.AmazonS3Config);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(System.String,System.String);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(System.String,System.String,Amazon.RegionEndpoint);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(System.String,System.String,Amazon.S3.AmazonS3Config);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(System.String,System.String,System.String);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(System.String,System.String,System.String,Amazon.RegionEndpoint);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.
+M:Amazon.S3.AmazonS3Client.#ctor(System.String,System.String,System.String,Amazon.S3.AmazonS3Config);Build S3 clients as PublisherS3Client: the stock client's S3 retry policy looks a bucket's region up over plain HTTP after any 400.

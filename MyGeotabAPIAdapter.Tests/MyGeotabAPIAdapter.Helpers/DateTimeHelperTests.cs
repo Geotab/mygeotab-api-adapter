@@ -70,62 +70,72 @@ namespace MyGeotabAPIAdapter.Tests
         }
     }
 
-    public class GetTimeSpanToNextDailyStartTimeUTCTestData_BadData : TheoryData<DateTime, int>
+    public class GetTimeSpanToNextDailyStartTimeUTCTestData_BadData : TheoryData<DateTime, int, string>
     {
         public GetTimeSpanToNextDailyStartTimeUTCTestData_BadData()
         {
+            // Each case sits one second outside its limit and also supplies text the exception message must contain (the limit and its value). While each guard has its own message, a case can then only pass on the guard it is meant to test, with the limit it is meant to have.
+
             // Previous or current day's scheduled run time has NOT completed, but runTimeAfterStartSeconds < MinRunTimeAfterStartSeconds (0)
             var currentDateTimeUTC = DateTime.UtcNow;
-            var runTimeAfterStartSeconds = -3600;
+            var runTimeAfterStartSeconds = -1;
             var dailyStartTimeUTC = currentDateTimeUTC.AddHours(-1);
-            Add(dailyStartTimeUTC, runTimeAfterStartSeconds);
+            Add(dailyStartTimeUTC, runTimeAfterStartSeconds, "minimum allowed value of '0'");
 
             // Previous or current day's scheduled run time has NOT completed, but runTimeAfterStartSeconds > MaxRunTimeAfterStartSeconds (86400)
             currentDateTimeUTC = DateTime.UtcNow;
-            runTimeAfterStartSeconds = -86401;
+            runTimeAfterStartSeconds = 86401;
             dailyStartTimeUTC = currentDateTimeUTC.AddHours(-1);
+            Add(dailyStartTimeUTC, runTimeAfterStartSeconds, "maximum allowed value of '86400'");
+        }
+    }
+
+    public class GetTimeSpanToNextDailyStartTimeUTCTestData_BoundaryData : TheoryData<DateTime, int>
+    {
+        public GetTimeSpanToNextDailyStartTimeUTCTestData_BoundaryData()
+        {
+            // runTimeAfterStartSeconds = MinRunTimeAfterStartSeconds (0). Allowed.
+            var currentDateTimeUTC = DateTime.UtcNow;
+            var runTimeAfterStartSeconds = 0;
+            var dailyStartTimeUTC = currentDateTimeUTC.AddHours(-1);
+            Add(dailyStartTimeUTC, runTimeAfterStartSeconds);
+
+            // runTimeAfterStartSeconds = MaxRunTimeAfterStartSeconds (86400). Allowed.
+            runTimeAfterStartSeconds = 86400;
             Add(dailyStartTimeUTC, runTimeAfterStartSeconds);
         }
     }
 
-    public class TimeIntervalHasElapsedTestData : TheoryData<DateTime, DateTimeIntervalType, int, bool>
+    public class TimeIntervalHasElapsedTestData : TheoryData<TimeSpan, DateTimeIntervalType, int, bool>
     {
         public TimeIntervalHasElapsedTestData()
         {
+            // Each case supplies how long ago its interval started, not an absolute start time. The test works out the start time when it runs: this data is built at test discovery, and an absolute start time would let a slow run reach a "not elapsed" case after its interval has passed.
+
             // Elapsed - milliseconds
-            var startDateTime = DateTime.UtcNow.AddMilliseconds(-10000);
-            Add(startDateTime, DateTimeIntervalType.Milliseconds, 1, true);
+            Add(TimeSpan.FromMilliseconds(10000), DateTimeIntervalType.Milliseconds, 1, true);
             // Not elapsed - milliseconds
-            startDateTime = DateTime.UtcNow.AddMilliseconds(-1000);
-            Add(startDateTime, DateTimeIntervalType.Milliseconds, 50000, false);
+            Add(TimeSpan.FromMilliseconds(1000), DateTimeIntervalType.Milliseconds, 50000, false);
 
             // Elapsed - seconds
-            startDateTime = DateTime.UtcNow.AddSeconds(-10);
-            Add(startDateTime, DateTimeIntervalType.Seconds, 5, true);
+            Add(TimeSpan.FromSeconds(10), DateTimeIntervalType.Seconds, 5, true);
             // Not elapsed - seconds
-            startDateTime = DateTime.UtcNow.AddSeconds(-1);
-            Add(startDateTime, DateTimeIntervalType.Seconds, 30, false);
+            Add(TimeSpan.FromSeconds(1), DateTimeIntervalType.Seconds, 30, false);
 
             // Elapsed - minutes
-            startDateTime = DateTime.UtcNow.AddMinutes(-10);
-            Add(startDateTime, DateTimeIntervalType.Minutes, 5, true);
+            Add(TimeSpan.FromMinutes(10), DateTimeIntervalType.Minutes, 5, true);
             // Not elapsed - minutes
-            startDateTime = DateTime.UtcNow.AddMinutes(-2);
-            Add(startDateTime, DateTimeIntervalType.Minutes, 10, false);
+            Add(TimeSpan.FromMinutes(2), DateTimeIntervalType.Minutes, 10, false);
 
             // Elapsed - hours
-            startDateTime = DateTime.UtcNow.AddHours(-10);
-            Add(startDateTime, DateTimeIntervalType.Hours, 5, true);
+            Add(TimeSpan.FromHours(10), DateTimeIntervalType.Hours, 5, true);
             // Not elapsed - hours
-            startDateTime = DateTime.UtcNow.AddHours(-2);
-            Add(startDateTime, DateTimeIntervalType.Hours, 5, false);
+            Add(TimeSpan.FromHours(2), DateTimeIntervalType.Hours, 5, false);
 
             // Elapsed - days
-            startDateTime = DateTime.UtcNow.AddDays(-10);
-            Add(startDateTime, DateTimeIntervalType.Days, 5, true);
+            Add(TimeSpan.FromDays(10), DateTimeIntervalType.Days, 5, true);
             // Not elapsed - days
-            startDateTime = DateTime.UtcNow.AddDays(-2);
-            Add(startDateTime, DateTimeIntervalType.Days, 5, false);
+            Add(TimeSpan.FromDays(2), DateTimeIntervalType.Days, 5, false);
         }
     }
 
@@ -195,10 +205,20 @@ namespace MyGeotabAPIAdapter.Tests
 
         [Theory]
         [ClassData(typeof(GetTimeSpanToNextDailyStartTimeUTCTestData_BadData))]
-        public void GetTimeSpanToNextDailyStartTimeUTC_Exceptions(DateTime dailyStartTimeUTC, int runTimeAfterStartSeconds)
+        public void GetTimeSpanToNextDailyStartTimeUTC_Exceptions(DateTime dailyStartTimeUTC, int runTimeAfterStartSeconds, string expectedMessageFragment)
         {
             var dateTimeHelper = new DateTimeHelper();
-            Assert.Throws<ArgumentException>(() => dateTimeHelper.GetTimeSpanToNextDailyStartTimeUTC(dailyStartTimeUTC, runTimeAfterStartSeconds));
+            var exception = Assert.Throws<ArgumentException>(() => dateTimeHelper.GetTimeSpanToNextDailyStartTimeUTC(dailyStartTimeUTC, runTimeAfterStartSeconds));
+            Assert.Contains(expectedMessageFragment, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [ClassData(typeof(GetTimeSpanToNextDailyStartTimeUTCTestData_BoundaryData))]
+        public void GetTimeSpanToNextDailyStartTimeUTC_Boundaries(DateTime dailyStartTimeUTC, int runTimeAfterStartSeconds)
+        {
+            var dateTimeHelper = new DateTimeHelper();
+            var exception = Record.Exception(() => dateTimeHelper.GetTimeSpanToNextDailyStartTimeUTC(dailyStartTimeUTC, runTimeAfterStartSeconds));
+            Assert.Null(exception);
         }
 
         [Theory]
@@ -212,8 +232,9 @@ namespace MyGeotabAPIAdapter.Tests
 
         [Theory]
         [ClassData(typeof(TimeIntervalHasElapsedTestData))]
-        public void TimeIntervalHasElapsed(DateTime startTimeUtc, DateTimeIntervalType dateTimeIntervalType, int interval, bool expected)
+        public void TimeIntervalHasElapsed(TimeSpan timeSinceStart, DateTimeIntervalType dateTimeIntervalType, int interval, bool expected)
         {
+            var startTimeUtc = DateTime.UtcNow - timeSinceStart;
             var dateTimeHelper = new DateTimeHelper();
             var result = dateTimeHelper.TimeIntervalHasElapsed(startTimeUtc, dateTimeIntervalType, interval);
             Assert.Equal(expected, result);

@@ -87,8 +87,10 @@
 /*** [START] Transaction wrapper ***/
 -- The whole upgrade runs in one transaction so that the version guard below actually
 -- enforces. PostgreSQL DDL is transactional, so a RAISE EXCEPTION aborts every change
--- made by this script regardless of how the client is invoked -- psql without
--- ON_ERROR_STOP=1 otherwise reports the error and carries on to the next statement.
+-- made by this script; psql without ON_ERROR_STOP=1 reports the error and carries on,
+-- but every later statement then fails and COMMIT rolls back. A client that rolls back
+-- only the failing statement (psql with ON_ERROR_ROLLBACK) carries on for real: the
+-- guard at the start of Part 1 then makes COMMIT fail if the script refused.
 BEGIN;
 /*** [END] Transaction wrapper ***/
 
@@ -97,6 +99,31 @@ BEGIN;
 DROP TABLE IF EXISTS "TMP_UpgradeDatabaseVersionTable";
 CREATE TEMPORARY TABLE "TMP_UpgradeDatabaseVersionTable" ("UpgradeDatabaseVersion" character varying(50));
 INSERT INTO "TMP_UpgradeDatabaseVersionTable" VALUES ('5.2.0.0');
+
+-- Guard against a refusal that the client skips. psql run with ON_ERROR_ROLLBACK=on and without
+-- ON_ERROR_STOP=1 (or any client that rolls back only the failing statement) carries on after an
+-- error, so neither of this script's refusals (the version check below, and the unique index at the
+-- start of Part 2) would stop the upgrade. Until both have passed and the block after the index clears
+-- it, the row in "TMP_UpgradeGuard" fires a deferred trigger at COMMIT that raises, so COMMIT fails and
+-- rolls back every change. The trigger is set to fire always, even under session_replication_role =
+-- replica. Only these two refusals are guarded: a later statement that fails
+-- is still skipped by such a client, so run this script with psql -v ON_ERROR_STOP=1. Run the whole
+-- file in one session, as psql -f does: run in pieces, or without its own BEGIN, it fails here.
+DROP TABLE IF EXISTS "TMP_UpgradeGuard";
+CREATE TEMPORARY TABLE "TMP_UpgradeGuard" ("Id" integer);
+CREATE OR REPLACE FUNCTION pg_temp."fnUpgradeGuard_Refused"() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_temp."TMP_UpgradeGuard") THEN
+        RAISE EXCEPTION 'ERROR: This upgrade was refused, but the client carried on (for example psql with ON_ERROR_ROLLBACK and without ON_ERROR_STOP=1, or any client that rolls back only the failing statement). Nothing has been committed. See the first error above, then run the upgrade scripts in order, each with psql -v ON_ERROR_STOP=1.';
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER "TR_UpgradeGuard_Refused" AFTER INSERT ON "TMP_UpgradeGuard"
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION pg_temp."fnUpgradeGuard_Refused"();
+ALTER TABLE "TMP_UpgradeGuard" ENABLE ALWAYS TRIGGER "TR_UpgradeGuard_Refused";
+INSERT INTO "TMP_UpgradeGuard" VALUES (1);
 
 DO $$
 DECLARE
@@ -117,6 +144,10 @@ BEGIN
     IF actual_starting_database_version <> required_starting_database_version THEN
         RAISE EXCEPTION 'ERROR: The current Geotab DIG Adapter database version is %, but this script can only be run against a database of version %.', actual_starting_database_version, required_starting_database_version;
     END IF;
+    -- The check passed: record it for this transaction only (a refusal above rolls this
+    -- block back, setting included). The guard's row is cleared after the unique index
+    -- at the start of Part 2, the script's other refusal.
+    PERFORM set_config('gda_upgrade.version_check_passed', 'yes', true);
 END $$;
 /*** [END] Part 1 of 3: Database Version Validation Above ***/
 
@@ -148,6 +179,23 @@ END $$;
 -- operator's decision and not this script's.
 CREATE UNIQUE INDEX "IX_OServiceTracking_ServiceId"
 ON gda."OServiceTracking" ("ServiceId");
+
+-- Clear the guard's row (see Part 1) only if the version check passed and the index above
+-- exists as created here: a valid unique index on OServiceTracking ("ServiceId") alone,
+-- with no predicate or expression. Otherwise COMMIT fails, and nothing is committed.
+DO $$
+BEGIN
+    IF current_setting('gda_upgrade.version_check_passed', true) = 'yes'
+       AND EXISTS (SELECT 1 FROM pg_index i
+                   JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                   WHERE i.indexrelid = to_regclass('gda."IX_OServiceTracking_ServiceId"')
+                     AND i.indrelid = 'gda."OServiceTracking"'::regclass
+                     AND i.indisunique AND i.indisvalid
+                     AND i.indnatts = 1 AND i.indpred IS NULL AND i.indexprs IS NULL
+                     AND a.attname = 'ServiceId') THEN
+        DELETE FROM "TMP_UpgradeGuard";
+    END IF;
+END $$;
 
 
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>

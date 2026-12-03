@@ -1,10 +1,15 @@
 namespace MyGeotabAPIAdapter.Database
 {
     /// <summary>
-    /// A row returned by spRetireDigPartitions. The procedure returns one row per partition it retired or declined to retire, followed by a summary row. In report mode it returns exactly the same rows, having changed nothing.
+    /// A row returned by spRetireDigPartitions. The procedure returns one row per partition it retired or declined to retire, followed by a summary row. In report mode it returns the rows Execute mode would, having changed nothing - on PostgreSQL, the rows of every Execute call it would take, since report mode is not capped.
     /// </summary>
     public class DigPartitionRetirementResult
     {
+        /// <summary>
+        /// PostgreSQL only: <c>true</c> when the call stopped because it had retired its MaxPartitionsToRetire, so that more may remain to retire and the procedure must be called again, in a new transaction; otherwise <c>false</c>, and always <c>false</c> in report mode. Every row of one call carries the same value. SQL Server's procedure returns no such column - it retires everything in one call - so it stays <c>false</c> there.
+        /// </summary>
+        public bool MorePartitionsRemain { get; set; }
+
         /// <summary>
         /// The database object the row refers to, or an empty value on the summary row.
         /// </summary>
@@ -100,6 +105,11 @@ namespace MyGeotabAPIAdapter.Database
         /// The unqualified index name. It always comes from the catalog.
         /// </summary>
         public string IndexName { get; set; }
+
+        /// <summary>
+        /// The unqualified name of the index's table, in the same schema. It always comes from the catalog.
+        /// </summary>
+        public string TableName { get; set; }
     }
 
     /// <summary>

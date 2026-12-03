@@ -32,7 +32,7 @@ namespace MyGeotabAPIAdapter.GeotabObjectMappers
                 GeotabId = entityToMapTo.Id.ToString(),
                 id = geotabIdConverter.ToGuid(entityToMapTo.Id),
                 Version = (long)entityToMapTo.Version,
-                RecordCreationTimeUtc = DateTime.UtcNow
+                RecordLastChangedUtc = DateTime.UtcNow
             };
             if (entityToMapTo.Annotations != null)
             {

@@ -1,6 +1,6 @@
 ﻿# MyGeotab API Adapter
 
-This repository contains two adapters for integrating with the Geotab platform. Each adapter has its own comprehensive README with architecture overview, configuration reference, operator guide, database schema reference, troubleshooting, and developer guide.
+This repository contains two adapters for integrating with the Geotab platform, and the Cloud Analytics Publisher, a companion application to the MyGeotab API Adapter. Each adapter has its own comprehensive README with architecture overview, configuration reference, operator guide, database schema reference, troubleshooting, and developer guide; the publisher's README covers how it works, its setup, configuration, operation and troubleshooting.
 
 ## MyGeotab API Adapter
 
@@ -17,6 +17,14 @@ The [Geotab DIG Adapter](GeotabDIGAdapter/README.md) is an application that push
 The two adapters can be used independently or together. They share the same `geotabadapterdb` database but use separate schemas.
 
 See the **[Geotab DIG Adapter README](GeotabDIGAdapter/README.md)** for full documentation.
+
+## Cloud Analytics Publisher
+
+The [Cloud Analytics Publisher](MyGeotabAPIAdapter.CloudAnalyticsPublisher/README.md) reads the MyGeotab API Adapter's database and writes its tables as Parquet files to Amazon S3, Azure Data Lake Storage Gen2 or a local folder, where Databricks Auto Loader or Snowflake Snowpipe can ingest them. It runs beside the MyGeotab API Adapter, is released with it at the same version number, and is optional: publishing is off by default in the MyGeotab API Adapter, which needs neither the publisher nor its schema.
+
+The publisher keeps its own state in its own schema, `gcap`, inside the MyGeotab API Adapter's database, and reads the adapter's tables through a database login of its own that can only read them.
+
+See the **[Cloud Analytics Publisher README](MyGeotabAPIAdapter.CloudAnalyticsPublisher/README.md)** for full documentation.
 
 ## Feedback
 

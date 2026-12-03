@@ -380,12 +380,26 @@ CREATE TABLE public."ExceptionEvents2" (
     "RuleId" bigint NOT NULL,
     "State" integer,
     "Version" bigint,
-    "RecordLastChangedUtc" timestamp without time zone NOT NULL
+    "RecordLastChangedUtc" timestamp without time zone NOT NULL,
+    "RuleGeotabId" character varying(50)
 )
 PARTITION BY RANGE ("ActiveFrom");
 
 
 ALTER TABLE public."ExceptionEvents2" OWNER TO geotabadapter_client;
+
+--
+-- Name: ExceptionEvents2PendingRules; Type: TABLE; Schema: public; Owner: geotabadapter_client
+--
+
+CREATE TABLE public."ExceptionEvents2PendingRules" (
+    "RuleGeotabId" character varying(50) NOT NULL,
+    "ActiveFromDay" date NOT NULL,
+    "RecordLastChangedUtc" timestamp without time zone NOT NULL
+);
+
+
+ALTER TABLE public."ExceptionEvents2PendingRules" OWNER TO geotabadapter_client;
 
 --
 -- Name: FaultData2; Type: TABLE; Schema: public; Owner: geotabadapter_client
@@ -1210,6 +1224,14 @@ ALTER TABLE public."stg_Zones2" OWNER TO geotabadapter_client;
 -- Name: vwStatsForLevel1DBMaintenance; Type: VIEW; Schema: public; Owner: geotabadapter_client
 --
 
+-- The view lists each table in public that Level 1 maintenance should vacuum or analyze:
+-- one whose dead rows exceed 20% of its live rows or 1,000, or whose modifications since
+-- its last ANALYZE exceed 10% of its live rows. Level 1 maintenance runs while the
+-- adapter's other services keep running.
+-- Tables whose names begin with stg_ (the staging tables) are left out. Each merge
+-- function empties its staging table with TRUNCATE TABLE, so statistics on one have no
+-- lasting value, and an ANALYZE or VACUUM on one only delays the merge's TRUNCATE, which
+-- waits for it. Autovacuum still covers them. Before version 5.3.0.0 they were returned.
 CREATE VIEW public."vwStatsForLevel1DBMaintenance" AS
  WITH orderedrows AS (
          SELECT pg_stat_user_tables.schemaname AS "SchemaName",
@@ -1220,7 +1242,7 @@ CREATE VIEW public."vwStatsForLevel1DBMaintenance" AS
             pg_stat_user_tables.n_mod_since_analyze AS "ModsSinceLastAnalyze",
             ((pg_stat_user_tables.n_mod_since_analyze)::numeric / (NULLIF(pg_stat_user_tables.n_live_tup, 0))::numeric) AS "PctModsSinceLastAnalyze"
            FROM pg_stat_user_tables
-          WHERE ((((pg_stat_user_tables.n_dead_tup)::numeric > (0.2 * (pg_stat_user_tables.n_live_tup)::numeric)) OR ((pg_stat_user_tables.n_mod_since_analyze)::numeric > (0.1 * (pg_stat_user_tables.n_live_tup)::numeric)) OR (pg_stat_user_tables.n_dead_tup > 1000)) AND (pg_stat_user_tables.schemaname = 'public'::name))
+          WHERE ((((pg_stat_user_tables.n_dead_tup)::numeric > (0.2 * (pg_stat_user_tables.n_live_tup)::numeric)) OR ((pg_stat_user_tables.n_mod_since_analyze)::numeric > (0.1 * (pg_stat_user_tables.n_live_tup)::numeric)) OR (pg_stat_user_tables.n_dead_tup > 1000)) AND (pg_stat_user_tables.schemaname = 'public'::name) AND (pg_stat_user_tables.relname !~ '^stg_'::text))
           ORDER BY ((pg_stat_user_tables.n_dead_tup)::numeric / (NULLIF(pg_stat_user_tables.n_live_tup, 0))::numeric) DESC, ((pg_stat_user_tables.n_mod_since_analyze)::numeric / (NULLIF(pg_stat_user_tables.n_live_tup, 0))::numeric) DESC
         )
  SELECT row_number() OVER () AS "RowId",
@@ -1240,44 +1262,185 @@ ALTER VIEW public."vwStatsForLevel1DBMaintenance" OWNER TO geotabadapter_client;
 -- Name: vwStatsForLevel2DBMaintenance; Type: VIEW; Schema: public; Owner: geotabadapter_client
 --
 
+-- The view lists every valid B-tree index in public with its bloat ratio: free space /
+-- length. The adapter creates only B-tree indexes. pgstattuple, which measures that
+-- ratio, raises an error for a BRIN, GIN or SP-GiST index, or an extension's; on
+-- PostgreSQL minor releases before 13.23, 14.20, 15.15, 16.11, 17.7 and 18.1 it can for a hash
+-- or GiST index too (an empty page, which a hash index gains as it grows); and it does
+-- for an invalid index of any kind, such as one that a CREATE INDEX CONCURRENTLY or
+-- REINDEX INDEX CONCURRENTLY that failed leaves behind. Before version 5.3.0.0 the view
+-- listed every index, so one such index, which a customer may add, failed every read of
+-- the view, and so every Level 2 run. Level 2 maintenance now leaves every index but a
+-- valid B-tree alone. Drop an invalid index, or rebuild it with REINDEX.
+-- Indexes of tables whose names begin with stg_ (the staging tables) are left out: each
+-- merge function empties its staging table with TRUNCATE TABLE, so rebuilding one of its
+-- indexes is pointless. Before version 5.3.0.0 they were listed, and the group and rule
+-- processors, which didn't pause for Level 2 maintenance then, could be merging into
+-- one.
+-- pgstattuple, which measures that ratio, reads the whole index, and Level 2 maintenance
+-- reads this view while the adapter's other services are paused. So the view first
+-- estimates, from the catalog alone (pg_class, pg_index and pg_stats), the most free
+-- space each index could hold, and calls pgstattuple only for an index whose estimate
+-- exceeds 0.25 or can't be made. Every other row carries the estimate, with
+-- IndexBloatRatioMeasured false, and the adapter rebuilds only measured rows.
+-- The estimate is designed to err high: it counts the least space the index's entries
+-- can take, and takes the rest of its pages, after the metapage, as free. So:
+--   - each entry is counted as its 8-byte header and 4-byte line pointer plus the
+--     average width of its key columns, with no alignment padding and no null bitmap,
+--     by the type the index stores each as (a name column, for one, is stored as a
+--     string of its own length, not in 64 bytes). A variable-width key column is
+--     counted only where the index can't compress it (it may compress a value of over
+--     510 bytes): a varchar or char column whose longest value fits in 510 bytes. Any
+--     other is counted as no bytes;
+--   - every page after the metapage is counted as 8,192 bytes free less its entries,
+--     as pgstattuple counts a deleted or unused page as wholly free, so page headers,
+--     internal pages and the high key on each page count as free space too;
+--   - deduplication may store a repeated key once, with a 6-byte heap pointer for each
+--     row. In a unique index whose key columns are all NOT NULL only the old versions
+--     of rows repeat, so its entries beyond the table's row count are taken to be 6
+--     bytes each. Any other index is taken to hold as few distinct keys as it can, the
+--     largest n_distinct of any one of its key columns, or is measured when a key
+--     column's n_distinct has been set by hand (ALTER TABLE ... SET (n_distinct = ...);
+--     after resetting it, run ANALYZE, as pg_stats keeps the value set until then).
+--     n_distinct comes from ANALYZE's sample, and can be too high on a table far larger
+--     than the sample: one with more rows than the sample's size squared, divided by 20
+--     (45 million at the default statistics target of 100). Measuring every such index
+--     on every run would read most of a large database's indexes, so such an index
+--     carries its estimate, and also has a day of the week (UTC), chosen by a hash of
+--     its oid. It is measured when that day falls after the date of the last successful
+--     Level 2 run (in DBMaintenanceLogs2), up to and including today: on the nightly
+--     default, on its day each week; after a night without a successful run, on the
+--     next run; and on every run when there has been no successful run for a week or
+--     more, or none yet. So an estimate too low there delays a rebuild by about a week,
+--     and by another week each time the run that measures it stops at the window's end
+--     before reaching it. The dates compare the adapter's clock (StartTimeUtc) with the
+--     database server's (now()): keep the two in step.
+-- A partial index
+-- (ANALYZE only estimates, from a sample, how many rows it holds), an index on a table
+-- never analyzed, one with a key column that pg_stats doesn't describe (an expression,
+-- say), and one whose entries the estimate finds would fill its pages (its inputs are
+-- then wrong) have no estimate and are measured. A B-tree of one page holds only its
+-- metapage and is given 0. The estimate trusts the statistics that VACUUM and ANALYZE
+-- keep: the gap between the cutoff and the rebuild threshold absorbs a row count about
+-- 7% too high, but not statistics that are wrong in other ways. The estimate keeps its
+-- own B-tree test (is_btree), which the filter above already ensures, so that it can
+-- never apply to an index of another kind.
+-- The cutoff, 0.25, must stay at or below the adapter's rebuild threshold of 0.3: an
+-- index whose ratio lay between the two would carry its estimate, never be measured,
+-- and so never be rebuilt. pg_stats shows a table's statistics to a role that may read
+-- the table, as the adapter's role, which owns the tables, may: it needs no new grant.
 CREATE VIEW public."vwStatsForLevel2DBMaintenance" AS
  WITH index_info AS (
          SELECT i.schemaname,
             i.relname AS tablename,
             i.indexrelname AS indexname,
-            c.oid AS index_oid
-           FROM (pg_stat_user_indexes i
-             JOIN pg_class c ON ((i.indexrelid = c.oid)))
-          WHERE (i.schemaname = 'public'::name)
-        ), pgstattuple_stats AS (
-         SELECT idx.index_oid,
-            pst.free_space,
-            pst.table_len
-           FROM (index_info idx
-             CROSS JOIN LATERAL public.pgstattuple((idx.index_oid)::regclass) pst)
-        ), index_sizes AS (
-         SELECT index_info.index_oid,
-            pg_relation_size((index_info.index_oid)::regclass) AS total_size
-           FROM index_info
+            i.indexrelid AS index_oid,
+            i.relid AS table_oid,
+            x.indisunique,
+            x.indkey,
+            (am.amname = 'btree'::name) AS is_btree,
+            (x.indpred IS NOT NULL) AS is_partial,
+            ic.reltuples AS index_tuples,
+            tc.reltuples AS table_tuples,
+            pg_relation_size((i.indexrelid)::regclass) AS index_size_bytes
+           FROM ((((pg_stat_user_indexes i
+             JOIN pg_index x ON ((x.indexrelid = i.indexrelid)))
+             JOIN pg_class ic ON ((ic.oid = i.indexrelid)))
+             JOIN pg_class tc ON ((tc.oid = i.relid)))
+             JOIN pg_am am ON ((am.oid = ic.relam)))
+          WHERE ((i.schemaname = 'public'::name) AND (i.relname !~ '^stg_'::text) AND (am.amname = 'btree'::name) AND x.indisvalid)
+        ), key_stats AS (
+         SELECT ii.index_oid,
+            count(*) AS key_columns,
+            count(s.avg_width) AS key_columns_with_stats,
+            sum(
+                CASE
+                    WHEN ((t.typlen > 0) OR ((t.typname = ANY (ARRAY['varchar'::name, 'bpchar'::name])) AND (ia.atttypmod > 4) AND ((((ia.atttypmod - 4) * 4) + 4) <= 510))) THEN ((s.avg_width)::double precision * ((1)::double precision - s.null_frac))
+                    ELSE (0)::double precision
+                END) AS key_bytes,
+            bool_and(a.attnotnull) AS key_columns_not_null,
+            bool_or(COALESCE(((a.attoptions)::text ~~ '%n_distinct=%'::text), false)) AS n_distinct_set_by_hand,
+            max(
+                CASE
+                    WHEN (s.n_distinct < (0)::double precision) THEN ((- s.n_distinct) * ii.table_tuples)
+                    ELSE s.n_distinct
+                END) AS min_distinct_keys,
+            min(COALESCE(NULLIF((a.attstattarget)::integer, '-1'::integer), (current_setting('default_statistics_target'::text))::integer)) AS statistics_target
+           FROM (((((index_info ii
+             CROSS JOIN LATERAL unnest((ii.indkey)::smallint[]) WITH ORDINALITY k(attnum, ord))
+             LEFT JOIN pg_attribute a ON (((a.attrelid = ii.table_oid) AND (a.attnum = k.attnum) AND (k.attnum > 0))))
+             LEFT JOIN pg_attribute ia ON (((ia.attrelid = ii.index_oid) AND (ia.attnum = k.ord))))
+             LEFT JOIN pg_type t ON ((t.oid = ia.atttypid)))
+             LEFT JOIN pg_stats s ON (((s.schemaname = ii.schemaname) AND (s.tablename = ii.tablename) AND (s.attname = a.attname) AND (NOT s.inherited))))
+          GROUP BY ii.index_oid
+        ), live_bytes AS (
+         SELECT ii.schemaname,
+            ii.tablename,
+            ii.indexname,
+            ii.index_oid,
+            ii.index_size_bytes,
+            (ii.is_btree AND (NOT ii.is_partial)) AS estimable,
+            ((NOT (ii.indisunique AND ks.key_columns_not_null)) AND (ii.table_tuples > ((((300 * ks.statistics_target))::double precision ^ (2)::double precision) / (20)::double precision))) AS distinct_count_untrusted,
+                CASE
+                    WHEN ((ii.index_tuples < (0)::double precision) OR (ii.table_tuples < (0)::double precision) OR (ks.key_columns_with_stats < ks.key_columns)) THEN NULL::double precision
+                    WHEN (ii.indisunique AND ks.key_columns_not_null) THEN ((LEAST(ii.index_tuples, ii.table_tuples) * ((12)::double precision + ks.key_bytes)) + (GREATEST((ii.index_tuples - ii.table_tuples), (0)::double precision) * (6)::double precision))
+                    WHEN ks.n_distinct_set_by_hand THEN NULL::double precision
+                    ELSE LEAST((ii.index_tuples * ((12)::double precision + ks.key_bytes)), ((LEAST(ks.min_distinct_keys, ii.index_tuples) * ((12)::double precision + ks.key_bytes)) + (GREATEST((ii.index_tuples - ks.min_distinct_keys), (0)::double precision) * (6)::double precision)))
+                END AS min_live_bytes
+           FROM (index_info ii
+             JOIN key_stats ks ON ((ks.index_oid = ii.index_oid)))
+        ), last_level2_run AS (
+         SELECT ((max(l."StartTimeUtc"))::date) AS last_date,
+            ((now() AT TIME ZONE 'UTC'::text))::date AS today
+           FROM public."DBMaintenanceLogs2" l
+          WHERE ((l."MaintenanceTypeId" = 2) AND l."Success")
+        ), estimates AS (
+         SELECT lb.schemaname,
+            lb.tablename,
+            lb.indexname,
+            lb.index_oid,
+            lb.index_size_bytes,
+                CASE
+                    WHEN (NOT lb.estimable) THEN NULL::double precision
+                    WHEN (lb.index_size_bytes <= 8192) THEN (0.0)::double precision
+                    WHEN (lb.min_live_bytes IS NULL) THEN NULL::double precision
+                    WHEN (lb.distinct_count_untrusted AND ((lr.last_date IS NULL) OR ((mod(((mod(((hashoid(lb.index_oid))::bigint + 2147483648), (7)::bigint) - (date_part('dow'::text, lr.last_date))::bigint) + 6), (7)::bigint) + 1) <= (lr.today - lr.last_date)))) THEN NULL::double precision
+                    WHEN (((((lb.index_size_bytes / 8192) - 1) * 8192))::double precision <= lb.min_live_bytes) THEN NULL::double precision
+                    ELSE ((((((lb.index_size_bytes / 8192) - 1) * 8192))::double precision - lb.min_live_bytes) / (lb.index_size_bytes)::double precision)
+                END AS max_bloat_ratio
+           FROM (live_bytes lb
+             CROSS JOIN last_level2_run lr)
         ), results AS (
-         SELECT i.indexname,
-            i.schemaname,
-            i.tablename,
-            pg_size_pretty(s.total_size) AS index_size,
-            s.total_size AS index_size_bytes,
-            ((ps.free_space)::double precision / (NULLIF(ps.table_len, 0))::double precision) AS bloat_ratio
-           FROM ((index_info i
-             JOIN pgstattuple_stats ps ON ((i.index_oid = ps.index_oid)))
-             JOIN index_sizes s ON ((i.index_oid = s.index_oid)))
+         SELECT e.schemaname,
+            e.tablename,
+            e.indexname,
+            e.index_size_bytes,
+            e.max_bloat_ratio,
+                CASE
+                    WHEN ((e.max_bloat_ratio IS NULL) OR (e.max_bloat_ratio > (0.25)::double precision)) THEN ( SELECT ((pst.free_space)::double precision / (NULLIF(pst.table_len, 0))::double precision)
+                       FROM public.pgstattuple((e.index_oid)::regclass) pst(table_len, tuple_count, tuple_len, tuple_percent, dead_tuple_count, dead_tuple_len, dead_tuple_percent, free_space, free_percent))
+                    ELSE NULL::double precision
+                END AS measured_bloat_ratio,
+            ((e.max_bloat_ratio IS NULL) OR (e.max_bloat_ratio > (0.25)::double precision)) AS measured
+           FROM estimates e
         ), orderedrows AS (
          SELECT results.schemaname AS "SchemaName",
             results.tablename AS "TableName",
             results.indexname AS "IndexName",
-            results.index_size AS "IndexSizeText",
+            pg_size_pretty(results.index_size_bytes) AS "IndexSizeText",
             results.index_size_bytes AS "IndexSize",
-            COALESCE(results.bloat_ratio, (0.0)::double precision) AS "IndexBloatRatio"
+            COALESCE(
+                CASE
+                    WHEN results.measured THEN results.measured_bloat_ratio
+                    ELSE results.max_bloat_ratio
+                END, (0.0)::double precision) AS "IndexBloatRatio",
+            results.measured AS "IndexBloatRatioMeasured"
            FROM results
-          ORDER BY results.index_size_bytes DESC, results.bloat_ratio DESC
+          ORDER BY results.index_size_bytes DESC, COALESCE(
+                CASE
+                    WHEN results.measured THEN results.measured_bloat_ratio
+                    ELSE results.max_bloat_ratio
+                END, (0.0)::double precision) DESC
         )
  SELECT row_number() OVER () AS "RowId",
     "SchemaName",
@@ -1285,7 +1448,8 @@ CREATE VIEW public."vwStatsForLevel2DBMaintenance" AS
     "IndexName",
     "IndexSizeText",
     "IndexSize",
-    "IndexBloatRatio"
+    "IndexBloatRatio",
+    "IndexBloatRatioMeasured"
    FROM orderedrows;
 
 
@@ -1446,6 +1610,14 @@ ALTER TABLE ONLY public."DBMaintenanceLogs2"
 
 
 --
+-- Name: DBPartitionInfo2 DBPartitionInfo2_pkey; Type: CONSTRAINT; Schema: public; Owner: geotabadapter_client
+--
+
+ALTER TABLE ONLY public."DBPartitionInfo2"
+    ADD CONSTRAINT "DBPartitionInfo2_pkey" PRIMARY KEY (id);
+
+
+--
 -- Name: OServiceTracking2 OServiceTracking2_pkey; Type: CONSTRAINT; Schema: public; Owner: geotabadapter_client
 --
 
@@ -1515,6 +1687,14 @@ ALTER TABLE ONLY public."EntityMetadata2"
 
 ALTER TABLE ONLY public."ExceptionEvents2"
     ADD CONSTRAINT "PK_ExceptionEvents2" PRIMARY KEY ("ActiveFrom", id);
+
+
+--
+-- Name: ExceptionEvents2PendingRules PK_ExceptionEvents2PendingRules; Type: CONSTRAINT; Schema: public; Owner: geotabadapter_client
+--
+
+ALTER TABLE ONLY public."ExceptionEvents2PendingRules"
+    ADD CONSTRAINT "PK_ExceptionEvents2PendingRules" PRIMARY KEY ("RuleGeotabId", "ActiveFromDay");
 
 
 --
@@ -1729,10 +1909,24 @@ CREATE INDEX "IX_DBMaintenanceLogs2_RecordLastChangedUtc" ON public."DBMaintenan
 
 
 --
+-- Name: IX_DBPartitionInfo2_RecordCreationTimeUtc; Type: INDEX; Schema: public; Owner: geotabadapter_client
+--
+
+CREATE INDEX "IX_DBPartitionInfo2_RecordCreationTimeUtc" ON public."DBPartitionInfo2" USING btree ("RecordCreationTimeUtc");
+
+
+--
 -- Name: IX_Devices2_RecordLastChangedUtc; Type: INDEX; Schema: public; Owner: geotabadapter_client
 --
 
 CREATE INDEX "IX_Devices2_RecordLastChangedUtc" ON public."Devices2" USING btree ("RecordLastChangedUtc");
+
+
+--
+-- Name: IX_DiagnosticIds2_GeotabId; Type: INDEX; Schema: public; Owner: geotabadapter_client
+--
+
+CREATE INDEX "IX_DiagnosticIds2_GeotabId" ON public."DiagnosticIds2" USING btree ("GeotabId") INCLUDE ("GeotabGUIDString");
 
 
 --
@@ -2309,8 +2503,8 @@ CREATE FUNCTION public."spFaultData2WithLagLeadLongLatBatch"("MaxDaysPerBatch" i
 --		BufferMinutes: When getting the DateTime range of a batch of unprocessed FaultData 
 --			records, this buffer is applied to either end of the DateTime range when 
 --			selecting LogRecords to use for interpolation such that lag LogRecords can be 
---			obtained for records that are “early” in the batch and lead LogRecords can be 
---			obtained for records that are “late” in the batch.
+--			obtained for records that are "early" in the batch and lead LogRecords can be 
+--			obtained for records that are "late" in the batch.
 -- ==========================================================================================
 DECLARE
 	-- Constants:
@@ -2404,14 +2598,16 @@ BEGIN
 	start_time := end_time;
 
 	-- ======================================================================================
-	-- STEP 3: 
-	-- Get min and max DateTime values by Device for unprocessed FaultDataLocations2 
-	-- records. Also get associated min and max DateTime values for LogRecords2 records where
-	-- the DateTimes of the LogRecords are greater than or equal to the min DateTimes of the 
-	-- unprocessed FaultDataLocations2 records. Do this ONLY for Devices that have both 
+	-- STEP 3:
+	-- Get min and max DateTime values by Device for unprocessed FaultDataLocations2
+	-- records. Also get each such Device's first and last LogRecords2 DateTime from the
+	-- earliest of those unprocessed DateTimes on. Do this ONLY for Devices that have both
 	-- FaultData and LogRecords. Exclude data from the EARLIEST partition.
+	-- Each Device's first and last LogRecords2 DateTime is found by two lookups on
+	-- IX_LogRecords2_DeviceId_DateTime, rather than by aggregating every LogRecords2 record
+	-- from that earliest DateTime on. CROSS JOIN LATERAL leaves out a Device with none.
 	DROP TABLE IF EXISTS "TMP_DeviceDataMinMaxDateTimes";
-	
+
 	-- Create and populate the temporary table
 	CREATE TEMP TABLE "TMP_DeviceDataMinMaxDateTimes" AS
 	WITH FaultDataMinMax AS (
@@ -2423,22 +2619,32 @@ BEGIN
 	      AND fdl."LongLatProcessed" = false
 	    GROUP BY fdl."DeviceId"
 	),
-	FilteredLogRecords AS (
-	    SELECT lr."DeviceId",
-	           MIN(lr."DateTime") AS "DeviceLogRecords2MinDateTime",
-	           MAX(lr."DateTime") AS "DeviceLogRecords2MaxDateTime"
-	    FROM public."LogRecords2" lr
-		WHERE lr."DateTime" >= (SELECT MIN("DeviceFaultData2MinDateTime") FROM FaultDataMinMax)
-	    GROUP BY lr."DeviceId"
+	LowerBound AS (
+	    SELECT MIN("DeviceFaultData2MinDateTime") AS "MinDateTime" FROM FaultDataMinMax
 	)
 	SELECT fd."DeviceId",
 	       fd."DeviceFaultData2MinDateTime",
 	       fd."DeviceFaultData2MaxDateTime",
-	       flr."DeviceLogRecords2MinDateTime",
-	       flr."DeviceLogRecords2MaxDateTime"
+	       lrmin."DateTime" AS "DeviceLogRecords2MinDateTime",
+	       lrmax."DateTime" AS "DeviceLogRecords2MaxDateTime"
 	FROM FaultDataMinMax fd
-	INNER JOIN FilteredLogRecords flr
-	    ON fd."DeviceId" = flr."DeviceId";	
+	CROSS JOIN LowerBound b
+	CROSS JOIN LATERAL (
+	    SELECT lr."DateTime"
+	    FROM public."LogRecords2" lr
+	    WHERE lr."DeviceId" = fd."DeviceId"
+	      AND lr."DateTime" >= b."MinDateTime"
+	    ORDER BY lr."DateTime" ASC
+	    LIMIT 1
+	) lrmin
+	CROSS JOIN LATERAL (
+	    SELECT lr."DateTime"
+	    FROM public."LogRecords2" lr
+	    WHERE lr."DeviceId" = fd."DeviceId"
+	      AND lr."DateTime" >= b."MinDateTime"
+	    ORDER BY lr."DateTime" DESC
+	    LIMIT 1
+	) lrmax;	
 
     -- -- Log
 	GET DIAGNOSTICS record_count = ROW_COUNT;
@@ -2796,11 +3002,16 @@ CREATE FUNCTION public."spMerge_stg_ChargeEvents2"() RETURNS void
 --  - Uses a multi-step process (DELETE movers + MERGE) within a transaction.
 -- ==========================================================================================
 BEGIN
+    -- Refuse to run unless keys_ChargeEvents2 is being maintained.
+    PERFORM public."fnKeys_AssertMaintained"('ChargeEvents2');
+
 
 	-- Create temporary table to store IDs of any records where "StartTime" has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
+        "id" uuid NOT NULL,
+        "StartTime" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "StartTime")
     );
 	
     -- De-duplicate staging table by selecting the latest record per "id".
@@ -2816,18 +3027,21 @@ BEGIN
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id");
     -- Index on ("StartTime", "id") for the INSERT ... ON CONFLICT.
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("StartTime", "id");
+    ANALYZE "TMP_DeduplicatedStaging";
 
 	-- Identify records where StartTime has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+    INSERT INTO "TMP_MovedRecordIds" ("id", "StartTime")
+    SELECT s."id", k."StartTime"
     FROM "TMP_DeduplicatedStaging" s
-    JOIN public."ChargeEvents2" d ON s."id" = d."id"
-    WHERE s."StartTime" <> d."StartTime";
+    JOIN public."keys_ChargeEvents2" k ON k."id" = s."id"
+    WHERE s."StartTime" <> k."StartTime";
 
 	-- Delete the old versions of these records from the target table.
     IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
         DELETE FROM public."ChargeEvents2" AS d
-        WHERE d."id" IN (SELECT m."id" FROM "TMP_MovedRecordIds" m);
+        USING "TMP_MovedRecordIds" m
+        WHERE d."StartTime" = m."StartTime" AND d."id" = m."id";
     END IF;
 
     -- Perform upsert.
@@ -3087,7 +3301,12 @@ CREATE FUNCTION public."spMerge_stg_Diagnostics2"("SetEntityStatusDeletedForMiss
 --
 -- Notes:
 --   - No transaction used as application should manage the transaction.
+--   - Analyzes Diagnostics2 and DiagnosticIds2 when it inserts as many rows into either as
+--     the planner's statistics say that table holds (see the comment before the self-heal).
 -- ==========================================================================================
+DECLARE
+    "Diagnostics2RowsInserted" bigint;
+    "DiagnosticIds2RowsInserted" bigint;
 BEGIN
     -- Create temporary table for storing merge output.
 	DROP TABLE IF EXISTS "TMP_MergeOutput";
@@ -3184,16 +3403,50 @@ BEGIN
 	SELECT * FROM merge_results;
 
     -- Insert into DiagnosticIds2 for inserts and updates to Diagnostics2 where there isn't
-	-- already a record for the subject GeotabGUIDString + GeotabId combination.
+	-- already a record for the subject GeotabGUIDString + GeotabId combination. The unique
+	-- constraint on that combination skips the existing ones: a NOT EXISTS on DiagnosticIds2 here
+	-- read the table this statement fills, and when the table was empty and analyzed (as after a
+	-- clear, once autovacuum has run), it was planned as a nested loop that scanned the table again
+	-- for every row, reading every page the statement had written so far: 45 seconds for 66,000
+	-- diagnostics. A skipped row uses up an id from the sequence.
     INSERT INTO public."DiagnosticIds2" ("GeotabGUIDString", "GeotabId", "HasShimId", "FormerShimGeotabGUIDString", "RecordLastChangedUtc")
     SELECT "GeotabGUIDString", "GeotabId", "HasShimId", "FormerShimGeotabGUIDString", "RecordLastChangedUtc"
     FROM "TMP_MergeOutput"
     WHERE "Action" IN ('INSERT', 'UPDATE')
-    AND NOT EXISTS (
-        SELECT 1 FROM public."DiagnosticIds2" di
-        WHERE di."GeotabGUIDString" = "TMP_MergeOutput"."GeotabGUIDString"
-        AND di."GeotabId" = "TMP_MergeOutput"."GeotabId"
-    );
+    ON CONFLICT ("GeotabGUIDString", "GeotabId") DO NOTHING;
+    GET DIAGNOSTICS "DiagnosticIds2RowsInserted" = ROW_COUNT;
+
+    -- Bring the planner's statistics on Diagnostics2 and DiagnosticIds2 up to date when this merge
+    -- inserted at least as many rows into either table as its statistics say it holds. The self-heal
+    -- below reads both tables in full and is planned from those statistics. Once the tables have been
+    -- emptied with DELETE (as the clear script empties them) and then analyzed, the statistics say
+    -- each table is empty although its pages remain, so the planner expects one row whatever this
+    -- merge has just inserted, and chooses a nested loop that compares every row of one table with
+    -- every row of the other: 10 to 22 minutes for 66,000 diagnostics, against seconds with current
+    -- statistics. ANALYZE counts the rows this transaction inserted. A merge that adds a few rows to
+    -- tables already holding many doesn't analyze. The statistics only make the merge faster, so an
+    -- ANALYZE that fails (a lock it can't get within lock_timeout, say) is reported as a warning in
+    -- the server log and the merge goes on without it; a cancellation still stops the merge. Each
+    -- table is analyzed on its own, so that a failure on one leaves the other's statistics current.
+    SELECT count(*) INTO "Diagnostics2RowsInserted" FROM "TMP_MergeOutput" WHERE "Action" = 'INSERT';
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        WHERE (c.oid = 'public."Diagnostics2"'::regclass
+               AND "Diagnostics2RowsInserted" > 0 AND "Diagnostics2RowsInserted" >= c.reltuples)
+           OR (c.oid = 'public."DiagnosticIds2"'::regclass
+               AND "DiagnosticIds2RowsInserted" > 0 AND "DiagnosticIds2RowsInserted" >= c.reltuples)
+    ) THEN
+        BEGIN
+            ANALYZE public."Diagnostics2";
+        EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING 'spMerge_stg_Diagnostics2: ANALYZE of Diagnostics2 failed (SQLSTATE %): %. The merge continues, and may be slow.', SQLSTATE, SQLERRM;
+        END;
+        BEGIN
+            ANALYZE public."DiagnosticIds2";
+        EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING 'spMerge_stg_Diagnostics2: ANALYZE of DiagnosticIds2 failed (SQLSTATE %): %. The merge continues, and may be slow.', SQLSTATE, SQLERRM;
+        END;
+    END IF;
 
     -- Self-heal: Restore missing DiagnosticIds2 entries for any active Diagnostics2
     -- rows. This covers the case where DiagnosticIds2 rows were deleted but the
@@ -3209,17 +3462,22 @@ BEGIN
         AND di."GeotabId" = d."GeotabId"
     );
 
-    -- If SetEntityStatusDeletedForMissingDiagnostics is TRUE, set EntityStatus to 0 (Deleted)
-    -- for any records in Diagnostics2 where there is no corresponding record with the same
-    -- GeotabGUIDString in stg_Diagnostics2.
-    IF "SetEntityStatusDeletedForMissingDiagnostics" THEN
+    -- If "SetEntityStatusDeletedForMissingDiagnostics" is true, set the EntityStatus to 0 (Deleted) for any
+    -- records in the Diagnostics2 table for which there is no corresponding record with the same
+    -- GeotabGUIDString in the stg_Diagnostics2 table:
+    -- - only if stg_Diagnostics2 holds rows: a merge repeated after one that already ran (a commit retried
+    --   because its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected.
+    IF "SetEntityStatusDeletedForMissingDiagnostics" AND EXISTS (SELECT 1 FROM public."stg_Diagnostics2") THEN
         UPDATE public."Diagnostics2" d
         SET "EntityStatus" = 0,
 			"RecordLastChangedUtc" = clock_timestamp() AT TIME ZONE 'UTC'
         WHERE NOT EXISTS (
             SELECT 1 FROM public."stg_Diagnostics2" s
             WHERE s."GeotabGUIDString" = d."GeotabGUIDString"
-        );
+        )
+        AND d."EntityStatus" <> 0;
     END IF;
 
     -- Truncate staging table
@@ -3250,10 +3508,15 @@ CREATE FUNCTION public."spMerge_stg_DriverChanges2"() RETURNS void
 --   - Uses a multi-step process (DELETE movers + INSERT ON CONFLICT) within a transaction block.
 -- ==========================================================================================
 BEGIN
+    -- Refuse to run unless keys_DriverChanges2 is being maintained.
+    PERFORM public."fnKeys_AssertMaintained"('DriverChanges2');
+
     -- Create temporary table to store IDs of any records where DateTime has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
+        "id" uuid NOT NULL,
+        "DateTime" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "DateTime")
     );	
 
     -- De-duplicate staging table by selecting the latest record per "id".
@@ -3266,18 +3529,23 @@ BEGIN
 
     -- Add an index to the temporary table on the column used for conflict resolution.
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id");
+    ANALYZE "TMP_DeduplicatedStaging";
 
     -- Identify records where DateTime has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+    INSERT INTO "TMP_MovedRecordIds" ("id", "DateTime")
+    SELECT s."id", k."DateTime"
     FROM "TMP_DeduplicatedStaging" s
-    INNER JOIN public."DriverChanges2" d ON s."id" = d."id"
-    WHERE s."DateTime" IS DISTINCT FROM d."DateTime";
+    INNER JOIN public."keys_DriverChanges2" k ON k."id" = s."id"
+    WHERE s."DateTime" IS DISTINCT FROM k."DateTime";
 
-    -- Delete the old versions of these records from the target table.
-    DELETE FROM public."DriverChanges2" AS d
-    USING "TMP_MovedRecordIds" m
-    WHERE d."id" = m."id";
+    -- Delete the old versions of these records from the target table, only when records moved: a DELETE ... USING
+    -- plans, and so locks, every partition of the table and its indexes, even when the list is empty.
+    IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
+        DELETE FROM public."DriverChanges2" AS d
+        USING "TMP_MovedRecordIds" m
+        WHERE d."DateTime" = m."DateTime" AND d."id" = m."id";
+    END IF;
 
     -- Perform upsert.
     -- Inserts new records AND records whose DateTime changed (deleted above).
@@ -3355,12 +3623,24 @@ CREATE FUNCTION public."spMerge_stg_ExceptionEvents2"() RETURNS void
 --
 -- Notes:
 --  - Uses a multi-step process (DELETE movers + MERGE) within a transaction.
+--  - Finds movers through keys_ExceptionEvents2, which holds the current ActiveFrom
+--    of every record, so that a batch reads only the partitions it writes to.
+--  - Keeps each event's rule GeotabId in "RuleGeotabId". The rule of an event that is
+--    not in Rules2 yet is recorded, with the day of the event's "ActiveFrom", in
+--    ExceptionEvents2PendingRules; spResolveExceptionEvents2RuleIds fills in those
+--    events' "RuleId" once the rule reaches Rules2.
 -- ==========================================================================================
 BEGIN
-	-- Create temporary table to store IDs of any records where ActiveFrom has changed.
+    -- Refuse to run unless keys_ExceptionEvents2 is being maintained.
+    PERFORM public."fnKeys_AssertMaintained"('ExceptionEvents2');
+
+	-- Create temporary table to store the IDs and old ActiveFrom values of any records
+	-- where ActiveFrom has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
+        "id" uuid NOT NULL,
+        "ActiveFrom" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "ActiveFrom")
     );
 
     -- De-duplicate staging table by selecting the latest record per "id".
@@ -3382,18 +3662,22 @@ BEGIN
     -- Add necessary indexes to the temporary table
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id"); -- For identifying movers
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("ActiveFrom", "id"); -- For INSERT ON CONFLICT
+    ANALYZE "TMP_DeduplicatedStaging";
 
-	-- Identify records where ActiveFrom has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+	-- Identify records where ActiveFrom has changed, with their old ActiveFrom.
+    INSERT INTO "TMP_MovedRecordIds" ("id", "ActiveFrom")
+    SELECT s."id", k."ActiveFrom"
     FROM "TMP_DeduplicatedStaging" s
-    JOIN public."ExceptionEvents2" d ON s."id" = d."id"
-    WHERE s."ActiveFrom" <> d."ActiveFrom";
+    JOIN public."keys_ExceptionEvents2" k ON k."id" = s."id"
+    WHERE s."ActiveFrom" <> k."ActiveFrom";
 
-    -- Delete the old versions of these "mover" records from the target table.
+    -- Delete the old versions of these "mover" records from the target table, by
+    -- their full primary key, so that only their old partitions are read.
     IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
         DELETE FROM public."ExceptionEvents2" AS d
-        WHERE d."id" IN (SELECT m."id" FROM "TMP_MovedRecordIds" m);
+        USING "TMP_MovedRecordIds" m
+        WHERE d."ActiveFrom" = m."ActiveFrom" AND d."id" = m."id";
     END IF;
 
     -- Perform upsert.
@@ -3411,6 +3695,7 @@ BEGIN
 		"DurationTicks", 
 		"LastModifiedDateTime", 
 		"RuleId", 
+		"RuleGeotabId",
 		"State",
         "Version", 
 		"RecordLastChangedUtc"
@@ -3426,6 +3711,7 @@ BEGIN
 		s."DurationTicks", 
 		s."LastModifiedDateTime", 
 		s."LookedUpRuleId", -- s."LookedUpRuleId" from the temp table is used for the target "RuleId".
+		s."RuleGeotabId",
         s."State", 
 		s."Version", 
 		s."RecordLastChangedUtc"
@@ -3441,6 +3727,7 @@ BEGIN
         "DurationTicks" = EXCLUDED."DurationTicks",
         "LastModifiedDateTime" = EXCLUDED."LastModifiedDateTime",
         "RuleId" = EXCLUDED."RuleId", -- EXCLUDED.RuleId refers to the value attempted to be inserted, which is LookedUpRuleId.
+        "RuleGeotabId" = EXCLUDED."RuleGeotabId",
         "State" = EXCLUDED."State",
         "Version" = EXCLUDED."Version",
         "RecordLastChangedUtc" = EXCLUDED."RecordLastChangedUtc"
@@ -3453,9 +3740,28 @@ BEGIN
         OR d."DurationTicks" IS DISTINCT FROM EXCLUDED."DurationTicks"
         OR d."LastModifiedDateTime" IS DISTINCT FROM EXCLUDED."LastModifiedDateTime"
         OR d."RuleId" IS DISTINCT FROM EXCLUDED."RuleId" -- Compares target's RuleId with the new LookedUpRuleId.
+        OR d."RuleGeotabId" IS DISTINCT FROM EXCLUDED."RuleGeotabId"
         OR d."State" IS DISTINCT FROM EXCLUDED."State"
         OR d."Version" IS DISTINCT FROM EXCLUDED."Version";
         -- RecordLastChangedUtc not evaluated as it should never match.
+
+    -- Record each rule and day of "ActiveFrom" of the staged events whose rule is not in
+    -- Rules2 yet, so that spResolveExceptionEvents2RuleIds can fill in those events'
+    -- "RuleId" once RuleProcessor2 writes the rule.
+    INSERT INTO public."ExceptionEvents2PendingRules" AS p (
+        "RuleGeotabId",
+        "ActiveFromDay",
+        "RecordLastChangedUtc"
+    )
+    SELECT
+        s."RuleGeotabId",
+        s."ActiveFrom"::date,
+        MAX(s."RecordLastChangedUtc")
+    FROM "TMP_DeduplicatedStaging" s
+    WHERE s."LookedUpRuleId" IS NULL
+    GROUP BY s."RuleGeotabId", s."ActiveFrom"::date
+    ON CONFLICT ("RuleGeotabId", "ActiveFromDay") DO UPDATE SET
+        "RecordLastChangedUtc" = EXCLUDED."RecordLastChangedUtc";
 
     -- Clear staging table.
     TRUNCATE TABLE public."stg_ExceptionEvents2";
@@ -3547,15 +3853,22 @@ BEGIN
         OR d."EntityStatus" IS DISTINCT FROM EXCLUDED."EntityStatus";
         -- RecordLastChangedUtc not evaluated as it should never match.
 
-    -- If SetEntityStatusDeletedForMissingGroups is TRUE, mark missing Groups as deleted.
-    IF "SetEntityStatusDeletedForMissingGroups" THEN
+    -- If "SetEntityStatusDeletedForMissingGroups" is true, set the EntityStatus to 0 (Deleted) for any records
+    -- in the Groups2 table for which there is no corresponding record with the same GeotabId in the stg_Groups2
+    -- table:
+    -- - only if stg_Groups2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected.
+    IF "SetEntityStatusDeletedForMissingGroups" AND EXISTS (SELECT 1 FROM public."stg_Groups2") THEN
         UPDATE public."Groups2" d
         SET "EntityStatus" = 0,
             "RecordLastChangedUtc" = clock_timestamp() AT TIME ZONE 'UTC'
         WHERE NOT EXISTS (
             SELECT 1 FROM public."stg_Groups2" s
             WHERE s."GeotabId" = d."GeotabId"
-        );
+        )
+        AND d."EntityStatus" <> 0;
     END IF;
 
     -- Clear staging table.
@@ -3654,15 +3967,24 @@ BEGIN
         OR d."EntityStatus" IS DISTINCT FROM EXCLUDED."EntityStatus";        
         -- RecordLastChangedUtc not evaluated as it should never match.
 
-    -- If SetEntityStatusDeletedForMissingRules is TRUE, mark missing Rules as deleted.
-    IF "SetEntityStatusDeletedForMissingRules" THEN
+    -- If "SetEntityStatusDeletedForMissingRules" is true, set the EntityStatus to 0 (Deleted) for any records
+    -- in the Rules2 table for which there is no corresponding record with the same GeotabId in the stg_Rules2
+    -- table:
+    -- - only if stg_Rules2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected;
+    -- - never the sentinel record (id -1), which no feed returns.
+    IF "SetEntityStatusDeletedForMissingRules" AND EXISTS (SELECT 1 FROM public."stg_Rules2") THEN
         UPDATE public."Rules2" d
         SET "EntityStatus" = 0,
             "RecordLastChangedUtc" = clock_timestamp() AT TIME ZONE 'UTC'
         WHERE NOT EXISTS (
             SELECT 1 FROM public."stg_Rules2" s
             WHERE s."GeotabId" = d."GeotabId"
-        );
+        )
+        AND d."EntityStatus" <> 0
+        AND d."id" <> -1;
     END IF;
 	
     -- Clear staging table.
@@ -4016,15 +4338,22 @@ BEGIN
         OR d."EntityStatus" IS DISTINCT FROM EXCLUDED."EntityStatus";
         -- RecordLastChangedUtc not evaluated as it should never match.
 
-    -- If SetEntityStatusDeletedForMissingZoneTypes is TRUE, mark missing ZoneTypes as deleted.
-    IF "SetEntityStatusDeletedForMissingZoneTypes" THEN
+    -- If "SetEntityStatusDeletedForMissingZoneTypes" is true, set the EntityStatus to 0 (Deleted) for any
+    -- records in the ZoneTypes2 table for which there is no corresponding record with the same GeotabId in the
+    -- stg_ZoneTypes2 table:
+    -- - only if stg_ZoneTypes2 holds rows: a merge repeated after one that already ran (a commit retried
+    --   because its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected.
+    IF "SetEntityStatusDeletedForMissingZoneTypes" AND EXISTS (SELECT 1 FROM public."stg_ZoneTypes2") THEN
         UPDATE public."ZoneTypes2" d
         SET "EntityStatus" = 0,
             "RecordLastChangedUtc" = clock_timestamp() AT TIME ZONE 'UTC'
         WHERE NOT EXISTS (
             SELECT 1 FROM public."stg_ZoneTypes2" s
             WHERE s."GeotabId" = d."GeotabId"
-        );
+        )
+        AND d."EntityStatus" <> 0;
     END IF;
 
     -- Clear staging table.
@@ -4144,15 +4473,23 @@ BEGIN
 	    OR d."EntityStatus" IS DISTINCT FROM EXCLUDED."EntityStatus";
 	    -- RecordLastChangedUtc not evaluated as it should never match.
 
-    -- If SetEntityStatusDeletedForMissingZones is TRUE, mark missing Zones as deleted.
-    IF "SetEntityStatusDeletedForMissingZones" THEN
+    -- If "SetEntityStatusDeletedForMissingZones" is true, set the EntityStatus to 0 (Deleted) for any records
+    -- in the Zones2 table for which there is no corresponding record with the same id in the stg_Zones2 table:
+    -- - only if stg_Zones2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected;
+    -- - never the sentinel record (id -1), which no feed returns.
+    IF "SetEntityStatusDeletedForMissingZones" AND EXISTS (SELECT 1 FROM public."stg_Zones2") THEN
         UPDATE public."Zones2" d
         SET "EntityStatus" = 0,
             "RecordLastChangedUtc" = clock_timestamp() AT TIME ZONE 'UTC'
         WHERE NOT EXISTS (
             SELECT 1 FROM public."stg_Zones2" s
             WHERE s."id" = d."id"
-        );
+        )
+        AND d."EntityStatus" <> 0
+        AND d."id" <> -1;
     END IF;
 
     -- Clear staging table.
@@ -4166,6 +4503,118 @@ $$;
 
 
 ALTER FUNCTION public."spMerge_stg_Zones2"("SetEntityStatusDeletedForMissingZones" boolean) OWNER TO geotabadapter_client;
+
+--
+-- Name: spResolveExceptionEvents2RuleIds(timestamp without time zone); Type: FUNCTION; Schema: public; Owner: geotabadapter_client
+--
+
+CREATE FUNCTION public."spResolveExceptionEvents2RuleIds"("RecordLastChangedUtc" timestamp without time zone) RETURNS TABLE("ResolvedCount" bigint, "ActiveFromMin" timestamp without time zone, "ActiveFromMax" timestamp without time zone)
+    LANGUAGE plpgsql
+    AS $_$
+-- ==========================================================================================
+-- Description:
+--  Fills in the "RuleId" of ExceptionEvents2 rows that were merged before their rule
+--  reached Rules2. spMerge_stg_ExceptionEvents2 keeps each row's rule GeotabId in
+--  "RuleGeotabId" and records, in ExceptionEvents2PendingRules, each rule and day of
+--  "ActiveFrom" that has such rows. For each pending day whose rule is now in Rules2,
+--  newest day first, this function sets "RuleId", and "RecordLastChangedUtc" to the value
+--  given, on the rule's rows of that day that have no "RuleId" yet, and removes the
+--  pending day once it is done.
+--
+-- Notes:
+--  - Bounded per call: at most max_rows rows and max_days pending days, so that a call
+--    never works on, or locks, more than a few days of ExceptionEvents2. The next calls
+--    carry on with what is left.
+--  - A pending day is recorded only for a day that had such rows, so a call never walks
+--    through empty days. Newest day first: recent exceptions are filled in first, and a
+--    rule with a long history waits behind no older day.
+--  - The days are found once per call: the pending days of rules that never reach Rules2
+--    stay in the table, one per day.
+--  - The adapter calls it right after spMerge_stg_ExceptionEvents2, in the same
+--    transaction, with the latest "RecordLastChangedUtc" of the batch it merged.
+--  - Returns one row: the number of rows updated, and the lowest and highest
+--    "ActiveFrom" among them (NULL when none).
+-- ==========================================================================================
+DECLARE
+    max_rows CONSTANT integer := 10000;
+    max_days CONSTANT integer := 7;
+    stamp timestamp without time zone := "RecordLastChangedUtc";
+    rows_left integer := max_rows;
+    pending record;
+    day_start timestamp without time zone;
+    day_last timestamp without time zone;
+    updated_count integer;
+    updated_min timestamp without time zone;
+    updated_max timestamp without time zone;
+    resolved_count bigint := 0;
+    resolved_min timestamp without time zone;
+    resolved_max timestamp without time zone;
+BEGIN
+    -- The newest pending days whose rule is now in Rules2.
+    FOR pending IN
+        SELECT p."RuleGeotabId" AS rule_geotab_id, r.id AS rule_id, p."ActiveFromDay" AS active_from_day
+        FROM public."ExceptionEvents2PendingRules" p
+        JOIN public."Rules2" r ON r."GeotabId" = p."RuleGeotabId"
+        ORDER BY p."ActiveFromDay" DESC, p."RuleGeotabId"
+        LIMIT max_days
+    LOOP
+        EXIT WHEN rows_left <= 0;
+
+        -- The day's first and last timestamp values. The last is 1 microsecond before the
+        -- next day, except on the last day a timestamp holds, which has no next day, and on
+        -- 'infinity' and '-infinity', which are a day of one value.
+        day_start := pending.active_from_day::timestamp without time zone;
+        IF NOT isfinite(pending.active_from_day) THEN
+            day_last := day_start;
+        ELSIF pending.active_from_day < date '294276-12-31' THEN
+            day_last := (pending.active_from_day + 1)::timestamp without time zone - interval '1 microsecond';
+        ELSE
+            day_last := timestamp '294276-12-31 23:59:59.999999';
+        END IF;
+
+        -- EXECUTE plans the update with the day's bounds as values, so that only the
+        -- day's partitions are planned and locked. A static statement here would get a
+        -- generic plan from a session's sixth call on, which plans and locks every
+        -- partition of ExceptionEvents2 and every index of each.
+        EXECUTE $sql$
+            WITH updated AS (
+                UPDATE public."ExceptionEvents2" AS d
+                SET "RuleId" = $1, "RecordLastChangedUtc" = $2
+                WHERE d."ActiveFrom" >= $4 AND d."ActiveFrom" <= $5
+                  AND (d."ActiveFrom", d.id) IN (
+                      SELECT e."ActiveFrom", e.id
+                      FROM public."ExceptionEvents2" AS e
+                      WHERE e."RuleId" IS NULL AND e."RuleGeotabId" IS NOT NULL AND e."RuleGeotabId" = $3
+                        AND e."ActiveFrom" >= $4 AND e."ActiveFrom" <= $5
+                      LIMIT $6)
+                RETURNING d."ActiveFrom")
+            SELECT COUNT(*)::integer, MIN("ActiveFrom"), MAX("ActiveFrom") FROM updated
+        $sql$
+        INTO updated_count, updated_min, updated_max
+        USING pending.rule_id, stamp, pending.rule_geotab_id, day_start, day_last, rows_left;
+
+        rows_left := rows_left - updated_count;
+        IF updated_count > 0 THEN
+            resolved_count := resolved_count + updated_count;
+            resolved_min := LEAST(resolved_min, updated_min);
+            resolved_max := GREATEST(resolved_max, updated_max);
+        END IF;
+
+        -- A day that gave fewer rows than were allowed is done. Otherwise the next call
+        -- carries on with the same day.
+        IF rows_left > 0 THEN
+            DELETE FROM public."ExceptionEvents2PendingRules" AS p
+            WHERE p."RuleGeotabId" = pending.rule_geotab_id
+              AND p."ActiveFromDay" = pending.active_from_day;
+        END IF;
+    END LOOP;
+
+    RETURN QUERY SELECT resolved_count, resolved_min, resolved_max;
+END;
+$_$;
+
+
+ALTER FUNCTION public."spResolveExceptionEvents2RuleIds"("RecordLastChangedUtc" timestamp without time zone) OWNER TO geotabadapter_client;
 
 --
 -- Name: spStatusData2WithLagLeadLongLatBatch(integer, integer, integer); Type: FUNCTION; Schema: public; Owner: geotabadapter_client
@@ -4191,8 +4640,8 @@ CREATE FUNCTION public."spStatusData2WithLagLeadLongLatBatch"("MaxDaysPerBatch" 
 --		BufferMinutes: When getting the DateTime range of a batch of unprocessed StatusData 
 --			records, this buffer is applied to either end of the DateTime range when 
 --			selecting LogRecords to use for interpolation such that lag LogRecords can be 
---			obtained for records that are “early” in the batch and lead LogRecords can be 
---			obtained for records that are “late” in the batch.
+--			obtained for records that are "early" in the batch and lead LogRecords can be 
+--			obtained for records that are "late" in the batch.
 -- ==========================================================================================
 DECLARE
 	-- Constants:
@@ -4286,14 +4735,16 @@ BEGIN
 	start_time := end_time;
 
 	-- ======================================================================================
-	-- STEP 3: 
-	-- Get min and max DateTime values by Device for unprocessed StatusDataLocations2 
-	-- records. Also get associated min and max DateTime values for LogRecords2 records where
-	-- the DateTimes of the LogRecords are greater than or equal to the min DateTimes of the 
-	-- unprocessed StatusDataLocations2 records. Do this ONLY for Devices that have both 
+	-- STEP 3:
+	-- Get min and max DateTime values by Device for unprocessed StatusDataLocations2
+	-- records. Also get each such Device's first and last LogRecords2 DateTime from the
+	-- earliest of those unprocessed DateTimes on. Do this ONLY for Devices that have both
 	-- StatusData and LogRecords. Exclude data from the EARLIEST partition.
+	-- Each Device's first and last LogRecords2 DateTime is found by two lookups on
+	-- IX_LogRecords2_DeviceId_DateTime, rather than by aggregating every LogRecords2 record
+	-- from that earliest DateTime on. CROSS JOIN LATERAL leaves out a Device with none.
 	DROP TABLE IF EXISTS "TMP_DeviceDataMinMaxDateTimes";
-	
+
 	-- Create and populate the temporary table
 	CREATE TEMP TABLE "TMP_DeviceDataMinMaxDateTimes" AS
 	WITH StatusDataMinMax AS (
@@ -4305,22 +4756,32 @@ BEGIN
 	      AND sdl."LongLatProcessed" = false
 	    GROUP BY sdl."DeviceId"
 	),
-	FilteredLogRecords AS (
-	    SELECT lr."DeviceId",
-	           MIN(lr."DateTime") AS "DeviceLogRecords2MinDateTime",
-	           MAX(lr."DateTime") AS "DeviceLogRecords2MaxDateTime"
-	    FROM public."LogRecords2" lr
-	    WHERE lr."DateTime" >= (SELECT MIN("DeviceStatusData2MinDateTime") FROM StatusDataMinMax)
-	    GROUP BY lr."DeviceId"
+	LowerBound AS (
+	    SELECT MIN("DeviceStatusData2MinDateTime") AS "MinDateTime" FROM StatusDataMinMax
 	)
 	SELECT sd."DeviceId",
 	       sd."DeviceStatusData2MinDateTime",
 	       sd."DeviceStatusData2MaxDateTime",
-	       flr."DeviceLogRecords2MinDateTime",
-	       flr."DeviceLogRecords2MaxDateTime"
+	       lrmin."DateTime" AS "DeviceLogRecords2MinDateTime",
+	       lrmax."DateTime" AS "DeviceLogRecords2MaxDateTime"
 	FROM StatusDataMinMax sd
-	INNER JOIN FilteredLogRecords flr
-	    ON sd."DeviceId" = flr."DeviceId";
+	CROSS JOIN LowerBound b
+	CROSS JOIN LATERAL (
+	    SELECT lr."DateTime"
+	    FROM public."LogRecords2" lr
+	    WHERE lr."DeviceId" = sd."DeviceId"
+	      AND lr."DateTime" >= b."MinDateTime"
+	    ORDER BY lr."DateTime" ASC
+	    LIMIT 1
+	) lrmin
+	CROSS JOIN LATERAL (
+	    SELECT lr."DateTime"
+	    FROM public."LogRecords2" lr
+	    WHERE lr."DeviceId" = sd."DeviceId"
+	      AND lr."DateTime" >= b."MinDateTime"
+	    ORDER BY lr."DateTime" DESC
+	    LIMIT 1
+	) lrmax;
 
     -- Log
 	GET DIAGNOSTICS record_count = ROW_COUNT;
@@ -4764,6 +5225,13 @@ REVOKE ALL ON FUNCTION public."spMerge_stg_ZoneTypes2"("SetEntityStatusDeletedFo
 --
 
 REVOKE ALL ON FUNCTION public."spMerge_stg_Zones2"("SetEntityStatusDeletedForMissingZones" boolean) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION "spResolveExceptionEvents2RuleIds"("RecordLastChangedUtc" timestamp without time zone); Type: ACL; Schema: public; Owner: geotabadapter_client
+--
+
+REVOKE ALL ON FUNCTION public."spResolveExceptionEvents2RuleIds"("RecordLastChangedUtc" timestamp without time zone) FROM PUBLIC;
 
 
 --
@@ -5826,10 +6294,15 @@ AS $BODY$
 --   - Uses a multi-step process (DELETE movers + INSERT ON CONFLICT) within a transaction block.
 -- ==========================================================================================
 BEGIN
+    -- Refuse to run unless keys_DVIRDefectRemarks2 is being maintained.
+    PERFORM public."fnKeys_AssertMaintained"('DVIRDefectRemarks2');
+
     -- Create temporary table to store IDs of any records where DateTime has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
+        "id" uuid NOT NULL,
+        "DVIRLogDateTime" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "DVIRLogDateTime")
     );	
 
     -- De-duplicate staging table by selecting the latest record per "id".
@@ -5842,18 +6315,23 @@ BEGIN
 
     -- Add an index to the temporary table on the column used for conflict resolution.
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id");
+    ANALYZE "TMP_DeduplicatedStaging";
 
     -- Identify records where DVIRLogDateTime has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+    INSERT INTO "TMP_MovedRecordIds" ("id", "DVIRLogDateTime")
+    SELECT s."id", k."DVIRLogDateTime"
     FROM "TMP_DeduplicatedStaging" s
-    INNER JOIN public."DVIRDefectRemarks2" d ON s."id" = d."id"
-    WHERE s."DVIRLogDateTime" IS DISTINCT FROM d."DVIRLogDateTime";
+    INNER JOIN public."keys_DVIRDefectRemarks2" k ON k."id" = s."id"
+    WHERE s."DVIRLogDateTime" IS DISTINCT FROM k."DVIRLogDateTime";
 
-    -- Delete the old versions of these records from the target table.
-    DELETE FROM public."DVIRDefectRemarks2" AS d
-    USING "TMP_MovedRecordIds" m
-    WHERE d."id" = m."id";
+    -- Delete the old versions of these records from the target table, only when records moved: a DELETE ... USING
+    -- plans, and so locks, every partition of the table and its indexes, even when the list is empty.
+    IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
+        DELETE FROM public."DVIRDefectRemarks2" AS d
+        USING "TMP_MovedRecordIds" m
+        WHERE d."DVIRLogDateTime" = m."DVIRLogDateTime" AND d."id" = m."id";
+    END IF;
 
     -- Perform upsert.
     -- Inserts new records AND records whose DVIRLogDateTime changed (deleted above).
@@ -6212,11 +6690,16 @@ AS $BODY$
 --   - Uses a multi-step process (DELETE movers + INSERT ON CONFLICT) within a transaction block.
 -- ==========================================================================================
 BEGIN
+    -- Refuse to run unless keys_FuelAndEnergyUsed2 is being maintained.
+    PERFORM public."fnKeys_AssertMaintained"('FuelAndEnergyUsed2');
+
     -- Create temporary table to store IDs of any records where DateTime has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
-	);
+        "id" uuid NOT NULL,
+        "DateTime" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "DateTime")
+    );
 
     -- De-duplicate staging table by selecting the latest record per "id".
     DROP TABLE IF EXISTS "TMP_DeduplicatedStaging";
@@ -6227,18 +6710,23 @@ BEGIN
 
     -- Add an index to the temporary table on the column used for conflict resolution.
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id");
+    ANALYZE "TMP_DeduplicatedStaging";
 
     -- Identify records where DateTime has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+    INSERT INTO "TMP_MovedRecordIds" ("id", "DateTime")
+    SELECT s."id", k."DateTime"
     FROM "TMP_DeduplicatedStaging" s
-    INNER JOIN public."FuelAndEnergyUsed2" d ON s."id" = d."id"
-    WHERE s."DateTime" IS DISTINCT FROM d."DateTime";
+    INNER JOIN public."keys_FuelAndEnergyUsed2" k ON k."id" = s."id"
+    WHERE s."DateTime" IS DISTINCT FROM k."DateTime";
 
-    -- Delete the old versions of these records from the target table.
-    DELETE FROM public."FuelAndEnergyUsed2" AS d
-    USING "TMP_MovedRecordIds" m
-    WHERE d."id" = m."id";
+    -- Delete the old versions of these records from the target table, only when records moved: a DELETE ... USING
+    -- plans, and so locks, every partition of the table and its indexes, even when the list is empty.
+    IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
+        DELETE FROM public."FuelAndEnergyUsed2" AS d
+        USING "TMP_MovedRecordIds" m
+        WHERE d."DateTime" = m."DateTime" AND d."id" = m."id";
+    END IF;
 
     -- Perform upsert.
     -- Inserts new records AND records whose DateTime changed (deleted above).
@@ -6339,10 +6827,17 @@ AS $BODY$
 --   - Handles moving child (DVIRDefectRemarks2) records as well to prevent foreign key violations.
 -- ==========================================================================================
 BEGIN
+    -- Refuse to run unless the keys of DVIRDefects2 and DVIRDefectRemarks2 are being
+    -- maintained: this merge writes both tables.
+    PERFORM public."fnKeys_AssertMaintained"('DVIRDefects2');
+    PERFORM public."fnKeys_AssertMaintained"('DVIRDefectRemarks2');
+
     -- Create temporary table to store IDs of any records where DateTime has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
+        "id" uuid NOT NULL,
+        "DVIRLogDateTime" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "DVIRLogDateTime")
     );	
 
     -- De-duplicate staging table by selecting the latest record per "id".
@@ -6355,31 +6850,41 @@ BEGIN
 
     -- Add an index to the temporary table on the column used for conflict resolution.
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id");
+    ANALYZE "TMP_DeduplicatedStaging";
 
     -- Identify records where DVIRLogDateTime has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+    INSERT INTO "TMP_MovedRecordIds" ("id", "DVIRLogDateTime")
+    SELECT s."id", k."DVIRLogDateTime"
     FROM "TMP_DeduplicatedStaging" s
-    INNER JOIN public."DVIRDefects2" d ON s."id" = d."id"
-    WHERE s."DVIRLogDateTime" IS DISTINCT FROM d."DVIRLogDateTime";
-	
-	-- Save into a temporary table any DVIRDefectRemarks2 records that are children
-	-- of DVIRDefects2 records that are moving.
-	DROP TABLE IF EXISTS "TMP_DVIRDefectRemarks2ToReattach";
-    CREATE TEMP TABLE "TMP_DVIRDefectRemarks2ToReattach" AS
-    SELECT r.*
-    FROM public."DVIRDefectRemarks2" r
-    INNER JOIN "TMP_MovedRecordIds" m ON r."DVIRDefectId" = m."id";	
+    INNER JOIN public."keys_DVIRDefects2" k ON k."id" = s."id"
+    WHERE s."DVIRLogDateTime" IS DISTINCT FROM k."DVIRLogDateTime";
 
-	-- Detach (delete) any DVIRDefectRemarks2 records that are children of DVIRDefects2 records that are moving.
-    DELETE FROM public."DVIRDefectRemarks2" AS r
-    USING "TMP_DVIRDefectRemarks2ToReattach" m
-    WHERE r."id" = m."id";
+    -- The DVIRDefectRemarks2 records that are children of DVIRDefects2 records that are moving are saved in this
+    -- temporary table, empty unless a record moves.
+    DROP TABLE IF EXISTS "TMP_DVIRDefectRemarks2ToReattach";
+    CREATE TEMP TABLE "TMP_DVIRDefectRemarks2ToReattach" (LIKE public."DVIRDefectRemarks2");
 
-    -- Delete the old versions of these records from the target table.
-    DELETE FROM public."DVIRDefects2" AS d
-    USING "TMP_MovedRecordIds" m
-    WHERE d."id" = m."id";
+    -- Only when records moved: reading or deleting from these partitioned tables by the moved ids plans, and so
+    -- locks, every partition of each table and its indexes, even when the list is empty.
+    IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
+
+        -- Save any DVIRDefectRemarks2 records that are children of DVIRDefects2 records that are moving.
+        INSERT INTO "TMP_DVIRDefectRemarks2ToReattach"
+        SELECT r.*
+        FROM public."DVIRDefectRemarks2" r
+        INNER JOIN "TMP_MovedRecordIds" m ON r."DVIRLogDateTime" = m."DVIRLogDateTime" AND r."DVIRDefectId" = m."id";
+
+        -- Detach (delete) any DVIRDefectRemarks2 records that are children of DVIRDefects2 records that are moving.
+        DELETE FROM public."DVIRDefectRemarks2" AS r
+        USING "TMP_DVIRDefectRemarks2ToReattach" m
+        WHERE r."DVIRLogDateTime" = m."DVIRLogDateTime" AND r."id" = m."id";
+
+        -- Delete the old versions of these records from the target table.
+        DELETE FROM public."DVIRDefects2" AS d
+        USING "TMP_MovedRecordIds" m
+        WHERE d."DVIRLogDateTime" = m."DVIRLogDateTime" AND d."id" = m."id";
+    END IF;
 
     -- Perform upsert.
     -- Inserts new records AND records whose DVIRLogDateTime changed (deleted above).
@@ -6473,7 +6978,7 @@ BEGIN
 		r."DateTime",
         r."Remark", 
 		r."RemarkUserId", 
-		r."RecordLastChangedUtc"
+		s."RecordLastChangedUtc" -- Written again now: use the staged parent's stamp, not the old one
     FROM "TMP_DVIRDefectRemarks2ToReattach" r
     INNER JOIN "TMP_DeduplicatedStaging" s ON r."DVIRDefectId" = s."id";
 
@@ -6526,10 +7031,18 @@ AS $BODY$
 -- 	   to prevent foreign key violations.
 -- ==========================================================================================
 BEGIN
+    -- Refuse to run unless the keys of DVIRLogs2, DVIRDefects2 and DVIRDefectRemarks2
+    -- are being maintained: this merge writes all three tables.
+    PERFORM public."fnKeys_AssertMaintained"('DVIRLogs2');
+    PERFORM public."fnKeys_AssertMaintained"('DVIRDefects2');
+    PERFORM public."fnKeys_AssertMaintained"('DVIRDefectRemarks2');
+
     -- Create temporary table to store IDs of any records where DateTime has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
+        "id" uuid NOT NULL,
+        "DateTime" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "DateTime")
     );	
 
     -- De-duplicate staging table by selecting the latest record per "id".
@@ -6542,47 +7055,57 @@ BEGIN
 
     -- Add an index to the temporary table on the column used for conflict resolution.
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id");
+    ANALYZE "TMP_DeduplicatedStaging";
 
     -- Identify records where DateTime has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+    INSERT INTO "TMP_MovedRecordIds" ("id", "DateTime")
+    SELECT s."id", k."DateTime"
     FROM "TMP_DeduplicatedStaging" s
-    INNER JOIN public."DVIRLogs2" d ON s."id" = d."id"
-    WHERE s."DateTime" IS DISTINCT FROM d."DateTime";
+    INNER JOIN public."keys_DVIRLogs2" k ON k."id" = s."id"
+    WHERE s."DateTime" IS DISTINCT FROM k."DateTime";
 
-	-- Save into a temporary table any DVIRDefectRemarks2 records that are grandchildren 
-	-- of DVIRLogs2 records that are moving.
-	DROP TABLE IF EXISTS "TMP_DVIRDefectRemarks2ToReattach";
-    CREATE TEMP TABLE "TMP_DVIRDefectRemarks2ToReattach" AS
-    SELECT r.*
-    FROM public."DVIRDefectRemarks2" r
-    INNER JOIN public."DVIRDefects2" d ON r."DVIRDefectId" = d."id"
-    INNER JOIN "TMP_MovedRecordIds" m ON d."DVIRLogId" = m."id";
+    -- The DVIRDefects2 records that are children, and the DVIRDefectRemarks2 records that are grandchildren, of
+    -- DVIRLogs2 records that are moving are saved in these temporary tables, empty unless a record moves.
+    DROP TABLE IF EXISTS "TMP_DVIRDefectRemarks2ToReattach";
+    CREATE TEMP TABLE "TMP_DVIRDefectRemarks2ToReattach" (LIKE public."DVIRDefectRemarks2");
+    DROP TABLE IF EXISTS "TMP_DVIRDefects2ToReattach";
+    CREATE TEMP TABLE "TMP_DVIRDefects2ToReattach" (LIKE public."DVIRDefects2");
 
-	-- Save into a temporary table any DVIRDefects2 records that are children 
-	-- of DVIRLogs2 records that are moving.
-	DROP TABLE IF EXISTS "TMP_DVIRDefects2ToReattach";
-    CREATE TEMP TABLE "TMP_DVIRDefects2ToReattach" AS
-    SELECT d.*
-    FROM public."DVIRDefects2" d
-    INNER JOIN "TMP_MovedRecordIds" m ON d."DVIRLogId" = m."id";
+    -- Only when records moved: reading or deleting from these partitioned tables by the moved ids plans, and so
+    -- locks, every partition of each table and its indexes, even when the list is empty.
+    IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
 
-	-- Detach (delete) any DVIRDefectRemarks2 records that are grandchildren
-	-- of DVIRLogs2 records that are moving.
-    DELETE FROM public."DVIRDefectRemarks2" AS r
-    USING "TMP_DVIRDefectRemarks2ToReattach" m
-    WHERE r."id" = m."id";
+        -- Save any DVIRDefectRemarks2 records that are grandchildren of DVIRLogs2 records that are moving.
+        INSERT INTO "TMP_DVIRDefectRemarks2ToReattach"
+        SELECT r.*
+        FROM public."DVIRDefectRemarks2" r
+        INNER JOIN public."DVIRDefects2" d ON r."DVIRLogDateTime" = d."DVIRLogDateTime" AND r."DVIRDefectId" = d."id"
+        INNER JOIN "TMP_MovedRecordIds" m ON d."DVIRLogDateTime" = m."DateTime" AND d."DVIRLogId" = m."id";
 
-	-- Detach (delete) any DVIRDefects2 records that are children
-	-- of DVIRLogs2 records that are moving.
-    DELETE FROM public."DVIRDefects2" AS d
-    USING "TMP_DVIRDefects2ToReattach" m
-    WHERE d."id" = m."id";
+        -- Save any DVIRDefects2 records that are children of DVIRLogs2 records that are moving.
+        INSERT INTO "TMP_DVIRDefects2ToReattach"
+        SELECT d.*
+        FROM public."DVIRDefects2" d
+        INNER JOIN "TMP_MovedRecordIds" m ON d."DVIRLogDateTime" = m."DateTime" AND d."DVIRLogId" = m."id";
 
-    -- Delete the old versions of these records from the target table.
-    DELETE FROM public."DVIRLogs2" AS d
-    USING "TMP_MovedRecordIds" m
-    WHERE d."id" = m."id";
+        -- Detach (delete) any DVIRDefectRemarks2 records that are grandchildren
+        -- of DVIRLogs2 records that are moving.
+        DELETE FROM public."DVIRDefectRemarks2" AS r
+        USING "TMP_DVIRDefectRemarks2ToReattach" m
+        WHERE r."DVIRLogDateTime" = m."DVIRLogDateTime" AND r."id" = m."id";
+
+        -- Detach (delete) any DVIRDefects2 records that are children
+        -- of DVIRLogs2 records that are moving.
+        DELETE FROM public."DVIRDefects2" AS d
+        USING "TMP_DVIRDefects2ToReattach" m
+        WHERE d."DVIRLogDateTime" = m."DVIRLogDateTime" AND d."id" = m."id";
+
+        -- Delete the old versions of these records from the target table.
+        DELETE FROM public."DVIRLogs2" AS d
+        USING "TMP_MovedRecordIds" m
+        WHERE d."DateTime" = m."DateTime" AND d."id" = m."id";
+    END IF;
 
     -- Perform upsert.
     -- Inserts new records AND records whose DateTime changed (deleted above).
@@ -6728,7 +7251,7 @@ BEGIN
         d."RepairDateTime", 
 		d."RepairStatusId", 
 		d."RepairUserId", 
-		d."RecordLastChangedUtc"
+		s."RecordLastChangedUtc" -- Written again now: use the staged parent's stamp, not the old one
     FROM "TMP_DVIRDefects2ToReattach" d
     INNER JOIN "TMP_DeduplicatedStaging" s ON d."DVIRLogId" = s."id";
 
@@ -6751,7 +7274,7 @@ BEGIN
 		r."DateTime",
         r."Remark", 
 		r."RemarkUserId", 
-		r."RecordLastChangedUtc"
+		s."RecordLastChangedUtc" -- Written again now: use the staged parent's stamp, not the old one
     FROM "TMP_DVIRDefectRemarks2ToReattach" r
     INNER JOIN "TMP_DVIRDefects2ToReattach" d ON r."DVIRDefectId" = d."id"
     INNER JOIN "TMP_DeduplicatedStaging" s ON d."DVIRLogId" = s."id";
@@ -6838,7 +7361,7 @@ CREATE TABLE public."DutyStatusLogs2" (
     "UserHosRuleSet" text,
     "VerifyDateTime" timestamp without time zone,
     "Version" bigint,
-    "RecordCreationTimeUtc" timestamp without time zone NOT NULL,
+    "RecordLastChangedUtc" timestamp without time zone NOT NULL,
     CONSTRAINT "PK_DutyStatusLogs2" PRIMARY KEY ("DateTime", "id")
 ) PARTITION BY RANGE ("DateTime");
 
@@ -6851,7 +7374,7 @@ CREATE INDEX "IX_DutyStatusLogs2_DriverId" ON public."DutyStatusLogs2" ("DriverI
 
 CREATE INDEX "IX_DutyStatusLogs2_EditRequestedByUserId" ON public."DutyStatusLogs2" ("EditRequestedByUserId");
 
-CREATE INDEX "IX_DutyStatusLogs2_RecordCreationTimeUtc" ON public."DutyStatusLogs2" ("RecordCreationTimeUtc");
+CREATE INDEX "IX_DutyStatusLogs2_RecordLastChangedUtc" ON public."DutyStatusLogs2" ("RecordLastChangedUtc");
 
 CREATE INDEX "IX_DutyStatusLogs2_DateTime_Device" ON public."DutyStatusLogs2" ("DateTime", "DeviceId");
 
@@ -6896,12 +7419,12 @@ CREATE TABLE public."stg_DutyStatusLogs2" (
     "UserHosRuleSet" text,
     "VerifyDateTime" timestamp without time zone,
     "Version" bigint,
-    "RecordCreationTimeUtc" timestamp without time zone NOT NULL
+    "RecordLastChangedUtc" timestamp without time zone NOT NULL
 );
 
 ALTER TABLE IF EXISTS public."stg_DutyStatusLogs2"
     OWNER TO geotabadapter_client;								  
-CREATE INDEX "IX_stg_DutyStatusLogs2_RecordCreationTimeUtc" ON public."stg_DutyStatusLogs2" ("id" ASC, "RecordCreationTimeUtc" ASC);
+CREATE INDEX "IX_stg_DutyStatusLogs2_RecordLastChangedUtc" ON public."stg_DutyStatusLogs2" ("id" ASC, "RecordLastChangedUtc" ASC);
 GRANT ALL ON TABLE public."stg_DutyStatusLogs2" TO geotabadapter_client;
 
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
@@ -6922,11 +7445,16 @@ AS $BODY$
 --   - Uses a multi-step process (DELETE movers + INSERT ON CONFLICT) within a transaction block.
 -- ==========================================================================================
 BEGIN
+    -- Refuse to run unless keys_DutyStatusLogs2 is being maintained.
+    PERFORM public."fnKeys_AssertMaintained"('DutyStatusLogs2');
+
     -- Create temporary table to store IDs of any records where DateTime has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
-	);
+        "id" uuid NOT NULL,
+        "DateTime" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "DateTime")
+    );
 	
     -- De-duplicate staging table by selecting the latest record per "id". Add a rownum
 	-- column so that it is not necessary to list all columns when populating this table.
@@ -6934,22 +7462,27 @@ BEGIN
     CREATE TEMP TABLE "TMP_DeduplicatedStaging" AS
     SELECT DISTINCT ON ("id") *
     FROM public."stg_DutyStatusLogs2"
-    ORDER BY "id", "RecordCreationTimeUtc" DESC;
+    ORDER BY "id", "RecordLastChangedUtc" DESC;
 	
     -- Add an index to the temporary table on the column used for conflict resolution.
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id");
+    ANALYZE "TMP_DeduplicatedStaging";
 
     -- Identify records where DateTime has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+    INSERT INTO "TMP_MovedRecordIds" ("id", "DateTime")
+    SELECT s."id", k."DateTime"
     FROM "TMP_DeduplicatedStaging" s
-    INNER JOIN public."DutyStatusLogs2" d ON s."id" = d."id"
-    WHERE s."DateTime" IS DISTINCT FROM d."DateTime";
+    INNER JOIN public."keys_DutyStatusLogs2" k ON k."id" = s."id"
+    WHERE s."DateTime" IS DISTINCT FROM k."DateTime";
 
-    -- Delete the old versions of these "mover" records from the target table.
-    DELETE FROM public."DutyStatusLogs2" AS d
-    USING "TMP_MovedRecordIds" m
-    WHERE d."id" = m."id";
+    -- Delete the old versions of these "mover" records from the target table, only when records moved: a DELETE ... USING
+    -- plans, and so locks, every partition of the table and its indexes, even when the list is empty.
+    IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
+        DELETE FROM public."DutyStatusLogs2" AS d
+        USING "TMP_MovedRecordIds" m
+        WHERE d."DateTime" = m."DateTime" AND d."id" = m."id";
+    END IF;
 
     -- Perform upsert.
     -- Inserts new records AND records whose DateTime changed (deleted above).
@@ -6987,7 +7520,7 @@ BEGIN
 		"UserHosRuleSet", 
 		"VerifyDateTime", 
 		"Version", 
-		"RecordCreationTimeUtc"
+		"RecordLastChangedUtc"
     )
     SELECT
         s."id", 
@@ -7023,7 +7556,7 @@ BEGIN
 		s."UserHosRuleSet", 
 		s."VerifyDateTime", 
 		s."Version", 
-		s."RecordCreationTimeUtc"
+		s."RecordLastChangedUtc"
     FROM "TMP_DeduplicatedStaging" s
     ON CONFLICT ("DateTime", "id")
 	DO UPDATE SET
@@ -7061,7 +7594,7 @@ BEGIN
         "UserHosRuleSet" = EXCLUDED."UserHosRuleSet",
         "VerifyDateTime" = EXCLUDED."VerifyDateTime",
         "Version" = EXCLUDED."Version",
-        "RecordCreationTimeUtc" = EXCLUDED."RecordCreationTimeUtc"
+        "RecordLastChangedUtc" = EXCLUDED."RecordLastChangedUtc"
     WHERE
         d."GeotabId" IS DISTINCT FROM EXCLUDED."GeotabId" OR
 		d."Annotations" IS DISTINCT FROM EXCLUDED."Annotations" OR
@@ -7094,7 +7627,7 @@ BEGIN
         d."UserHosRuleSet" IS DISTINCT FROM EXCLUDED."UserHosRuleSet" OR
         d."VerifyDateTime" IS DISTINCT FROM EXCLUDED."VerifyDateTime" OR
         d."Version" IS DISTINCT FROM EXCLUDED."Version";
-		-- RecordCreationTimeUtc not evaluated as it should never match.
+		-- RecordLastChangedUtc not evaluated as it should never match.
 
     -- Clear staging table.
     TRUNCATE TABLE public."stg_DutyStatusLogs2";
@@ -7203,11 +7736,16 @@ AS $BODY$
 --   - Uses a multi-step process (DELETE movers + INSERT ON CONFLICT) within a transaction block.
 -- ==========================================================================================
 BEGIN
+    -- Refuse to run unless keys_ShipmentLogs2 is being maintained.
+    PERFORM public."fnKeys_AssertMaintained"('ShipmentLogs2');
+
     -- Create temporary table to store IDs of any records where DateTime has changed.
     DROP TABLE IF EXISTS "TMP_MovedRecordIds";
     CREATE TEMP TABLE "TMP_MovedRecordIds" (
-        "id" uuid PRIMARY KEY
-	);
+        "id" uuid NOT NULL,
+        "DateTime" timestamp without time zone NOT NULL,
+        PRIMARY KEY ("id", "DateTime")
+    );
 
     -- De-duplicate staging table by selecting the latest record per "id" using
 	-- DISTINCT ON, ordered by "RecordLastChangedUtc" descending.
@@ -7219,18 +7757,23 @@ BEGIN
 
     -- Add an index to the temporary table on the column used for conflict resolution.
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("id");
+    ANALYZE "TMP_DeduplicatedStaging";
 
     -- Identify records where DateTime has changed.
-    INSERT INTO "TMP_MovedRecordIds" ("id")
-    SELECT s."id"
+    INSERT INTO "TMP_MovedRecordIds" ("id", "DateTime")
+    SELECT s."id", k."DateTime"
     FROM "TMP_DeduplicatedStaging" s
-    INNER JOIN public."ShipmentLogs2" d ON s."id" = d."id"
-    WHERE s."DateTime" IS DISTINCT FROM d."DateTime";
+    INNER JOIN public."keys_ShipmentLogs2" k ON k."id" = s."id"
+    WHERE s."DateTime" IS DISTINCT FROM k."DateTime";
 
-    -- Delete the old versions of these "mover" records from the target table.
-    DELETE FROM public."ShipmentLogs2" AS d
-    USING "TMP_MovedRecordIds" m
-    WHERE d."id" = m."id";
+    -- Delete the old versions of these "mover" records from the target table, only when records moved: a DELETE ... USING
+    -- plans, and so locks, every partition of the table and its indexes, even when the list is empty.
+    IF EXISTS (SELECT 1 FROM "TMP_MovedRecordIds") THEN
+        ANALYZE "TMP_MovedRecordIds";
+        DELETE FROM public."ShipmentLogs2" AS d
+        USING "TMP_MovedRecordIds" m
+        WHERE d."DateTime" = m."DateTime" AND d."id" = m."id";
+    END IF;
 
     -- Perform upsert.
     -- Inserts new records AND records whose DateTime changed (deleted above).
@@ -7348,7 +7891,7 @@ INSERT INTO public."Users2" (
 )
 VALUES (
     -3, 'UnknownDriverId', '1912-06-23 00:00:00', '2099-12-31 00:00:00', NULL,
-    NULL, 'No', NULL, true, NULL,
+    NULL, 'Unknown', NULL, true, NULL,
     'Driver', 'UnknownDriver', 1, '1912-06-23 00:00:00'
 );
 
@@ -7790,15 +8333,23 @@ BEGIN
         OR d."EntityStatus" IS DISTINCT FROM EXCLUDED."EntityStatus";
 		-- RecordLastChangedUtc not evaluated as it should never match.
 
-    -- If SetEntityStatusDeletedForMissingUsers is TRUE, mark missing users as deleted.
-    IF "SetEntityStatusDeletedForMissingUsers" THEN
+    -- If "SetEntityStatusDeletedForMissingUsers" is true, set the EntityStatus to 0 (Deleted) for any records
+    -- in the Users2 table for which there is no corresponding record with the same id in the stg_Users2 table:
+    -- - only if stg_Users2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected;
+    -- - never the sentinel records (ids -1, -2 and -3), which no feed returns.
+    IF "SetEntityStatusDeletedForMissingUsers" AND EXISTS (SELECT 1 FROM public."stg_Users2") THEN
         UPDATE public."Users2" d
         SET "EntityStatus" = 0,
             "RecordLastChangedUtc" = clock_timestamp() AT TIME ZONE 'UTC'
         WHERE NOT EXISTS (
             SELECT 1 FROM public."stg_Users2" s
             WHERE s."id" = d."id"
-        );
+        )
+        AND d."EntityStatus" <> 0
+        AND d."id" NOT IN (-1, -2, -3);
     END IF;
 
     -- Clear staging table.
@@ -7885,13 +8436,23 @@ BEGIN
         OR d."TmpTrailerId" IS DISTINCT FROM EXCLUDED."TmpTrailerId";
         -- RecordLastChangedUtc not evaluated as it should never match.
 
-    IF "SetEntityStatusDeletedForMissingDevices" THEN
+    -- If "SetEntityStatusDeletedForMissingDevices" is true, set the EntityStatus to 0 (Deleted) for any records
+    -- in the Devices2 table for which there is no corresponding record with the same id in the stg_Devices2
+    -- table:
+    -- - only if stg_Devices2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected;
+    -- - never the sentinel record (id -1), which no feed returns.
+    IF "SetEntityStatusDeletedForMissingDevices" AND EXISTS (SELECT 1 FROM public."stg_Devices2") THEN
         UPDATE public."Devices2" d
         SET "EntityStatus" = 0,
             "RecordLastChangedUtc" = clock_timestamp() AT TIME ZONE 'UTC'
         WHERE NOT EXISTS (
             SELECT 1 FROM public."stg_Devices2" s WHERE s."id" = d."id"
-        );
+        )
+        AND d."EntityStatus" <> 0
+        AND d."id" <> -1;
     END IF;
 
     TRUNCATE TABLE public."stg_Devices2";
@@ -7934,159 +8495,250 @@ AS $BODY$
 -- ==========================================================================================
 -- Description:
 --	 Upserts records from the stg_Trips2 staging table to the Trips2 table and then
---	 truncates the staging table.
+--	 truncates the staging table. A Trip is matched on DeviceId + Start, whatever its
+--	 stored EntityStatus, and its EntityStatus is set from DeletedDateTime: 0 (Deleted)
+--	 when the Trip has been deleted in MyGeotab, otherwise 1 (Active).
 --
 -- Notes:
 --   - No transaction used as application should manage the transaction.
+--   - The staged Trips are merged one Trips2 partition period (month, week or day, as
+--     recorded in DBPartitionInfo2) at a time, with that period's bounds passed as
+--     literals. Under the partitions spManagePartitions creates, only the partitions
+--     holding staged Trips are then scanned and locked.
 -- ==========================================================================================
+DECLARE
+    partition_unit text;
+    period_start public."Trips2"."Start"%TYPE;
+    period_start_literal text;
+    period_end_literal text;
+    period_end_operator text;
 BEGIN
     -- De-duplicate staging table by selecting the latest record per natural key (DeviceId, Start).
 	-- Uses DISTINCT ON to keep only the latest record per DeviceId + Start.
+	-- Of two staged records with the same RecordLastChangedUtc, the one staged later (higher
+	-- "id") is kept: staging rows are written in feed order, and the identity numbers them in
+	-- that order.
     DROP TABLE IF EXISTS "TMP_DeduplicatedStaging";
     CREATE TEMP TABLE "TMP_DeduplicatedStaging" AS
 	SELECT DISTINCT ON ("DeviceId", "Start") *
 	FROM public."stg_Trips2"
-	ORDER BY "DeviceId", "Start", "RecordLastChangedUtc" DESC;
+	ORDER BY "DeviceId", "Start", "RecordLastChangedUtc" DESC, "id" DESC;
     CREATE INDEX ON "TMP_DeduplicatedStaging" ("DeviceId", "Start");
+    -- Each partition period below reads its own staged Trips by Start.
+    CREATE INDEX ON "TMP_DeduplicatedStaging" ("Start");
 
-    -- Perform upsert.
-    INSERT INTO public."Trips2" AS d (
-        "GeotabId",
-        "AfterHoursDistance",
-        "AfterHoursDrivingDurationTicks",
-        "AfterHoursEnd",
-        "AfterHoursStart",
-        "AfterHoursStopDurationTicks",
-        "AverageSpeed",
-        "DeletedDateTime",
-        "DeviceId",
-        "Distance",
-        "DriverId",
-        "DrivingDurationTicks",
-        "EngineHours",
-        "IdlingDurationTicks",
-        "MaximumSpeed",
-        "NextTripStart",
-        "Odometer",
-        "SpeedRange1",
-        "SpeedRange1DurationTicks",
-        "SpeedRange2",
-        "SpeedRange2DurationTicks",
-        "SpeedRange3",
-        "SpeedRange3DurationTicks",
-        "Start",
-        "Stop",
-        "StopDurationTicks",
-        "StopPointX",
-        "StopPointY",
-        "WorkDistance",
-        "WorkDrivingDurationTicks",
-        "WorkStopDurationTicks",
-        "EntityStatus",
-        "RecordLastChangedUtc"
-    )
-    SELECT
-        s."GeotabId",
-        s."AfterHoursDistance",
-        s."AfterHoursDrivingDurationTicks",
-        s."AfterHoursEnd",
-        s."AfterHoursStart",
-        s."AfterHoursStopDurationTicks",
-        s."AverageSpeed",
-        s."DeletedDateTime",
-        s."DeviceId",
-        s."Distance",
-        s."DriverId",
-        s."DrivingDurationTicks",
-        s."EngineHours",
-        s."IdlingDurationTicks",
-        s."MaximumSpeed",
-        s."NextTripStart",
-        s."Odometer",
-        s."SpeedRange1",
-        s."SpeedRange1DurationTicks",
-        s."SpeedRange2",
-        s."SpeedRange2DurationTicks",
-        s."SpeedRange3",
-        s."SpeedRange3DurationTicks",
-        s."Start",
-        s."Stop",
-        s."StopDurationTicks",
-        s."StopPointX",
-        s."StopPointY",
-        s."WorkDistance",
-        s."WorkDrivingDurationTicks",
-        s."WorkStopDurationTicks",
-        s."EntityStatus",
-        s."RecordLastChangedUtc"
-    FROM "TMP_DeduplicatedStaging" s
-    ON CONFLICT ("DeviceId", "Start", "EntityStatus")
-    DO UPDATE SET
-		-- "id" is database-generated on insert.
-		-- "GeotabId" is NOT a unique identifier for a Trip and each update
-		-- for a Trip will have a different "GeotabId".
-		-- "DeviceId", "Start" and "EntityStatus" excluded since they are subject of ON CONFLICT.
-        "GeotabId" = EXCLUDED."GeotabId",
-        "AfterHoursDistance" = EXCLUDED."AfterHoursDistance",
-        "AfterHoursDrivingDurationTicks" = EXCLUDED."AfterHoursDrivingDurationTicks",
-        "AfterHoursEnd" = EXCLUDED."AfterHoursEnd",
-        "AfterHoursStart" = EXCLUDED."AfterHoursStart",
-        "AfterHoursStopDurationTicks" = EXCLUDED."AfterHoursStopDurationTicks",
-        "AverageSpeed" = EXCLUDED."AverageSpeed",
-        "DeletedDateTime" = EXCLUDED."DeletedDateTime",
-		"Distance" = EXCLUDED."Distance",
-        "DriverId" = EXCLUDED."DriverId",
-        "DrivingDurationTicks" = EXCLUDED."DrivingDurationTicks",
-        "EngineHours" = EXCLUDED."EngineHours",
-        "IdlingDurationTicks" = EXCLUDED."IdlingDurationTicks",
-        "MaximumSpeed" = EXCLUDED."MaximumSpeed",
-        "NextTripStart" = EXCLUDED."NextTripStart",
-        "Odometer" = EXCLUDED."Odometer",
-        "SpeedRange1" = EXCLUDED."SpeedRange1",
-        "SpeedRange1DurationTicks" = EXCLUDED."SpeedRange1DurationTicks",
-        "SpeedRange2" = EXCLUDED."SpeedRange2",
-        "SpeedRange2DurationTicks" = EXCLUDED."SpeedRange2DurationTicks",
-        "SpeedRange3" = EXCLUDED."SpeedRange3",
-        "SpeedRange3DurationTicks" = EXCLUDED."SpeedRange3DurationTicks",
-        "Stop" = EXCLUDED."Stop",
-        "StopDurationTicks" = EXCLUDED."StopDurationTicks",
-        "StopPointX" = EXCLUDED."StopPointX",
-        "StopPointY" = EXCLUDED."StopPointY",
-        "WorkDistance" = EXCLUDED."WorkDistance",
-        "WorkDrivingDurationTicks" = EXCLUDED."WorkDrivingDurationTicks",
-        "WorkStopDurationTicks" = EXCLUDED."WorkStopDurationTicks",
-        "RecordLastChangedUtc" = EXCLUDED."RecordLastChangedUtc"
-    WHERE
-        d."GeotabId" IS DISTINCT FROM EXCLUDED."GeotabId"
-        OR d."AfterHoursDistance" IS DISTINCT FROM EXCLUDED."AfterHoursDistance"
-        OR d."AfterHoursDrivingDurationTicks" IS DISTINCT FROM EXCLUDED."AfterHoursDrivingDurationTicks"
-        OR d."AfterHoursEnd" IS DISTINCT FROM EXCLUDED."AfterHoursEnd"
-        OR d."AfterHoursStart" IS DISTINCT FROM EXCLUDED."AfterHoursStart"
-        OR d."AfterHoursStopDurationTicks" IS DISTINCT FROM EXCLUDED."AfterHoursStopDurationTicks"
-        OR d."AverageSpeed" IS DISTINCT FROM EXCLUDED."AverageSpeed"
-        OR d."DeletedDateTime" IS DISTINCT FROM EXCLUDED."DeletedDateTime"
-        OR d."Distance" IS DISTINCT FROM EXCLUDED."Distance"
-        OR d."DriverId" IS DISTINCT FROM EXCLUDED."DriverId"
-        OR d."DrivingDurationTicks" IS DISTINCT FROM EXCLUDED."DrivingDurationTicks"
-        OR d."EngineHours" IS DISTINCT FROM EXCLUDED."EngineHours"
-        OR d."IdlingDurationTicks" IS DISTINCT FROM EXCLUDED."IdlingDurationTicks"
-        OR d."MaximumSpeed" IS DISTINCT FROM EXCLUDED."MaximumSpeed"
-        OR d."NextTripStart" IS DISTINCT FROM EXCLUDED."NextTripStart"
-        OR d."Odometer" IS DISTINCT FROM EXCLUDED."Odometer"
-        OR d."SpeedRange1" IS DISTINCT FROM EXCLUDED."SpeedRange1"
-        OR d."SpeedRange1DurationTicks" IS DISTINCT FROM EXCLUDED."SpeedRange1DurationTicks"
-        OR d."SpeedRange2" IS DISTINCT FROM EXCLUDED."SpeedRange2"
-        OR d."SpeedRange2DurationTicks" IS DISTINCT FROM EXCLUDED."SpeedRange2DurationTicks"
-        OR d."SpeedRange3" IS DISTINCT FROM EXCLUDED."SpeedRange3"
-        OR d."SpeedRange3DurationTicks" IS DISTINCT FROM EXCLUDED."SpeedRange3DurationTicks"
-        OR d."Stop" IS DISTINCT FROM EXCLUDED."Stop"
-        OR d."StopDurationTicks" IS DISTINCT FROM EXCLUDED."StopDurationTicks"
-        OR d."StopPointX" IS DISTINCT FROM EXCLUDED."StopPointX"
-        OR d."StopPointY" IS DISTINCT FROM EXCLUDED."StopPointY"
-        OR d."WorkDistance" IS DISTINCT FROM EXCLUDED."WorkDistance"
-        OR d."WorkDrivingDurationTicks" IS DISTINCT FROM EXCLUDED."WorkDrivingDurationTicks"
-        OR d."WorkStopDurationTicks" IS DISTINCT FROM EXCLUDED."WorkStopDurationTicks";
-        -- RecordLastChangedUtc not evaluated as it should never match.
+    -- EntityStatus is derived from DeletedDateTime, not taken from staging.
+    UPDATE "TMP_DeduplicatedStaging"
+    SET "EntityStatus" = CASE WHEN "DeletedDateTime" IS NULL THEN 1 ELSE 0 END
+    WHERE "EntityStatus" IS DISTINCT FROM CASE WHEN "DeletedDateTime" IS NULL THEN 1 ELSE 0 END;
+    ANALYZE "TMP_DeduplicatedStaging" ("DeviceId", "Start", "EntityStatus");
+
+    -- The partition period. The partitions spManagePartitions creates start at the beginning
+    -- of a month, a week (Monday) or a day, so each period below falls within one of them.
+    -- Under any other partitioning a period may span several partitions; the result is the
+    -- same. If no interval is recorded, a day is used: it is correct for any interval.
+    SELECT CASE "InitialPartitionInterval"
+               WHEN 'monthly' THEN 'month'
+               WHEN 'weekly' THEN 'week'
+               ELSE 'day'
+           END
+    INTO partition_unit
+    FROM public."DBPartitionInfo2"
+    ORDER BY "RecordCreationTimeUtc"
+    LIMIT 1;
+    partition_unit := COALESCE(partition_unit, 'day');
+
+    FOR period_start IN
+        SELECT DISTINCT date_trunc(partition_unit, "Start")
+        FROM "TMP_DeduplicatedStaging"
+        ORDER BY 1
+    LOOP
+        IF isfinite(period_start) THEN
+            period_start_literal := to_char(period_start, 'YYYY-MM-DD HH24:MI:SS.US');
+            period_end_literal := to_char(period_start + ('1 ' || partition_unit)::interval, 'YYYY-MM-DD HH24:MI:SS.US');
+            period_end_operator := '<';
+        ELSE
+            -- A Start of -infinity or infinity is a period of its own.
+            period_start_literal := period_start::text;
+            period_end_literal := period_start_literal;
+            period_end_operator := '<=';
+        END IF;
+
+        -- Update existing Trips. One row per Trip is updated: the row that already has the
+        -- derived EntityStatus or, if none has, the Trip's newest row. The unique key allows
+        -- one row per DeviceId + Start + EntityStatus, so a Trip with two rows (possible after
+        -- a hand-made change) never has two rows updated or a status that another row has.
+        EXECUTE format($sql$
+        UPDATE public."Trips2" AS d
+        SET
+            -- "id" is database-generated on insert.
+            -- "GeotabId" is NOT a unique identifier for a Trip and each update
+            -- for a Trip will have a different "GeotabId".
+            -- "DeviceId" and "Start" excluded since they are the key for matching.
+            "GeotabId" = s."GeotabId",
+            "AfterHoursDistance" = s."AfterHoursDistance",
+            "AfterHoursDrivingDurationTicks" = s."AfterHoursDrivingDurationTicks",
+            "AfterHoursEnd" = s."AfterHoursEnd",
+            "AfterHoursStart" = s."AfterHoursStart",
+            "AfterHoursStopDurationTicks" = s."AfterHoursStopDurationTicks",
+            "AverageSpeed" = s."AverageSpeed",
+            "DeletedDateTime" = s."DeletedDateTime",
+            "Distance" = s."Distance",
+            "DriverId" = s."DriverId",
+            "DrivingDurationTicks" = s."DrivingDurationTicks",
+            "EngineHours" = s."EngineHours",
+            "IdlingDurationTicks" = s."IdlingDurationTicks",
+            "MaximumSpeed" = s."MaximumSpeed",
+            "NextTripStart" = s."NextTripStart",
+            "Odometer" = s."Odometer",
+            "SpeedRange1" = s."SpeedRange1",
+            "SpeedRange1DurationTicks" = s."SpeedRange1DurationTicks",
+            "SpeedRange2" = s."SpeedRange2",
+            "SpeedRange2DurationTicks" = s."SpeedRange2DurationTicks",
+            "SpeedRange3" = s."SpeedRange3",
+            "SpeedRange3DurationTicks" = s."SpeedRange3DurationTicks",
+            "Stop" = s."Stop",
+            "StopDurationTicks" = s."StopDurationTicks",
+            "StopPointX" = s."StopPointX",
+            "StopPointY" = s."StopPointY",
+            "WorkDistance" = s."WorkDistance",
+            "WorkDrivingDurationTicks" = s."WorkDrivingDurationTicks",
+            "WorkStopDurationTicks" = s."WorkStopDurationTicks",
+            "EntityStatus" = s."EntityStatus",
+            "RecordLastChangedUtc" = s."RecordLastChangedUtc"
+        FROM (
+            SELECT DISTINCT ON (st."DeviceId", st."Start") st.*, t."id" AS "TargetId"
+            FROM "TMP_DeduplicatedStaging" st
+            JOIN public."Trips2" t
+                ON t."DeviceId" = st."DeviceId"
+                AND t."Start" = st."Start"
+                AND t."Start" >= %1$L::timestamp without time zone
+                AND t."Start" %3$s %2$L::timestamp without time zone
+            WHERE st."Start" >= %1$L::timestamp without time zone
+                AND st."Start" %3$s %2$L::timestamp without time zone
+            ORDER BY st."DeviceId", st."Start", (t."EntityStatus" = st."EntityStatus") DESC, t."id" DESC
+        ) AS s
+        WHERE d."id" = s."TargetId"
+            AND d."Start" = s."Start"
+            AND d."Start" >= %1$L::timestamp without time zone
+            AND d."Start" %3$s %2$L::timestamp without time zone
+            AND (
+                d."GeotabId" IS DISTINCT FROM s."GeotabId"
+                OR d."AfterHoursDistance" IS DISTINCT FROM s."AfterHoursDistance"
+                OR d."AfterHoursDrivingDurationTicks" IS DISTINCT FROM s."AfterHoursDrivingDurationTicks"
+                OR d."AfterHoursEnd" IS DISTINCT FROM s."AfterHoursEnd"
+                OR d."AfterHoursStart" IS DISTINCT FROM s."AfterHoursStart"
+                OR d."AfterHoursStopDurationTicks" IS DISTINCT FROM s."AfterHoursStopDurationTicks"
+                OR d."AverageSpeed" IS DISTINCT FROM s."AverageSpeed"
+                OR d."DeletedDateTime" IS DISTINCT FROM s."DeletedDateTime"
+                OR d."Distance" IS DISTINCT FROM s."Distance"
+                OR d."DriverId" IS DISTINCT FROM s."DriverId"
+                OR d."DrivingDurationTicks" IS DISTINCT FROM s."DrivingDurationTicks"
+                OR d."EngineHours" IS DISTINCT FROM s."EngineHours"
+                OR d."IdlingDurationTicks" IS DISTINCT FROM s."IdlingDurationTicks"
+                OR d."MaximumSpeed" IS DISTINCT FROM s."MaximumSpeed"
+                OR d."NextTripStart" IS DISTINCT FROM s."NextTripStart"
+                OR d."Odometer" IS DISTINCT FROM s."Odometer"
+                OR d."SpeedRange1" IS DISTINCT FROM s."SpeedRange1"
+                OR d."SpeedRange1DurationTicks" IS DISTINCT FROM s."SpeedRange1DurationTicks"
+                OR d."SpeedRange2" IS DISTINCT FROM s."SpeedRange2"
+                OR d."SpeedRange2DurationTicks" IS DISTINCT FROM s."SpeedRange2DurationTicks"
+                OR d."SpeedRange3" IS DISTINCT FROM s."SpeedRange3"
+                OR d."SpeedRange3DurationTicks" IS DISTINCT FROM s."SpeedRange3DurationTicks"
+                OR d."Stop" IS DISTINCT FROM s."Stop"
+                OR d."StopDurationTicks" IS DISTINCT FROM s."StopDurationTicks"
+                OR d."StopPointX" IS DISTINCT FROM s."StopPointX"
+                OR d."StopPointY" IS DISTINCT FROM s."StopPointY"
+                OR d."WorkDistance" IS DISTINCT FROM s."WorkDistance"
+                OR d."WorkDrivingDurationTicks" IS DISTINCT FROM s."WorkDrivingDurationTicks"
+                OR d."WorkStopDurationTicks" IS DISTINCT FROM s."WorkStopDurationTicks"
+                OR d."EntityStatus" IS DISTINCT FROM s."EntityStatus"
+                -- RecordLastChangedUtc not evaluated as it should never match.
+            )
+        $sql$, period_start_literal, period_end_literal, period_end_operator);
+
+        -- Insert new Trips. A staged Trip that is already stored has, after the update above, a row
+        -- with its DeviceId, Start and derived EntityStatus, so the unique key skips it (and uses up
+        -- an id from the sequence, as the upsert before 5.3.0.0 did). Not a NOT EXISTS on Trips2: on
+        -- statistics that say the partition is empty, as they do after a clear once autovacuum has
+        -- removed the deleted rows, PostgreSQL 14 and later planned that as a scan of the partition
+        -- for every staged Trip, reading every page the statement had written so far.
+        EXECUTE format($sql$
+        INSERT INTO public."Trips2" (
+            "GeotabId",
+            "AfterHoursDistance",
+            "AfterHoursDrivingDurationTicks",
+            "AfterHoursEnd",
+            "AfterHoursStart",
+            "AfterHoursStopDurationTicks",
+            "AverageSpeed",
+            "DeletedDateTime",
+            "DeviceId",
+            "Distance",
+            "DriverId",
+            "DrivingDurationTicks",
+            "EngineHours",
+            "IdlingDurationTicks",
+            "MaximumSpeed",
+            "NextTripStart",
+            "Odometer",
+            "SpeedRange1",
+            "SpeedRange1DurationTicks",
+            "SpeedRange2",
+            "SpeedRange2DurationTicks",
+            "SpeedRange3",
+            "SpeedRange3DurationTicks",
+            "Start",
+            "Stop",
+            "StopDurationTicks",
+            "StopPointX",
+            "StopPointY",
+            "WorkDistance",
+            "WorkDrivingDurationTicks",
+            "WorkStopDurationTicks",
+            "EntityStatus",
+            "RecordLastChangedUtc"
+        )
+        SELECT
+            s."GeotabId",
+            s."AfterHoursDistance",
+            s."AfterHoursDrivingDurationTicks",
+            s."AfterHoursEnd",
+            s."AfterHoursStart",
+            s."AfterHoursStopDurationTicks",
+            s."AverageSpeed",
+            s."DeletedDateTime",
+            s."DeviceId",
+            s."Distance",
+            s."DriverId",
+            s."DrivingDurationTicks",
+            s."EngineHours",
+            s."IdlingDurationTicks",
+            s."MaximumSpeed",
+            s."NextTripStart",
+            s."Odometer",
+            s."SpeedRange1",
+            s."SpeedRange1DurationTicks",
+            s."SpeedRange2",
+            s."SpeedRange2DurationTicks",
+            s."SpeedRange3",
+            s."SpeedRange3DurationTicks",
+            s."Start",
+            s."Stop",
+            s."StopDurationTicks",
+            s."StopPointX",
+            s."StopPointY",
+            s."WorkDistance",
+            s."WorkDrivingDurationTicks",
+            s."WorkStopDurationTicks",
+            s."EntityStatus",
+            s."RecordLastChangedUtc"
+        FROM "TMP_DeduplicatedStaging" s
+        WHERE s."Start" >= %1$L::timestamp without time zone
+            AND s."Start" %3$s %2$L::timestamp without time zone
+        ON CONFLICT ("DeviceId", "Start", "EntityStatus") DO NOTHING
+        $sql$, period_start_literal, period_end_literal, period_end_operator);
+    END LOOP;
 
     -- Clear staging table.
     TRUNCATE TABLE public."stg_Trips2";
@@ -8156,9 +8808,485 @@ GRANT EXECUTE ON FUNCTION public.pgstattuple(regclass) TO geotabadapter_client;
 
 
 
+/*** [START] Version 5.3.0.0 Updates ***/
+-- Two columns and two indexes are renamed in this version, in place above:
+-- RecordCreationTimeUtc becomes RecordLastChangedUtc on DutyStatusLogs2 and
+-- stg_DutyStatusLogs2, and so do their IX_..._RecordCreationTimeUtc indexes.
+-- The merge always overwrote the column on update, so it already held the time
+-- of each row's last change; spMerge_stg_DutyStatusLogs2 uses the new name.
+-- Indexes are added with each table's other indexes above: IX_DiagnosticIds2_GeotabId
+-- on DiagnosticIds2 (GeotabId), and DBPartitionInfo2's primary key and
+-- IX_DBPartitionInfo2_RecordCreationTimeUtc. Added below: the index
+-- IX_ExceptionEvents2_RuleGeotabId_Filtered, the table ExceptionEvents2PendingRules, and
+-- nine keys tables (one per partitioned table with a merge; see the note that opens
+-- them); no other tables are added or removed. Also in
+-- place above, in each function's last definition: the soft delete of the seven
+-- reference-table merges (spMerge_stg_Devices2, spMerge_stg_Users2,
+-- spMerge_stg_Zones2, spMerge_stg_ZoneTypes2, spMerge_stg_Groups2,
+-- spMerge_stg_Rules2 and spMerge_stg_Diagnostics2) runs only when its staging
+-- table holds rows, leaves rows already deleted alone, and never marks the
+-- sentinel rows deleted. And spMerge_stg_DVIRLogs2 and spMerge_stg_DVIRDefects2
+-- stamp the defects and remarks they re-attach under a moved log or defect with
+-- the staged parent's RecordLastChangedUtc, rather than keeping their old stamps.
+-- spMerge_stg_Trips2 sets EntityStatus from DeletedDateTime, matches a trip on
+-- DeviceId + Start alone, and of two staged records with the same
+-- RecordLastChangedUtc keeps the one staged later. spManagePartitions starts
+-- each table's partition
+-- creation at the table's newest partition, so retired periods are not created
+-- again, and creates partitions in batches of at most MaxPartitionsToCreate (a
+-- new third argument, default 180) per call, returning TRUE while more remain: in
+-- PG_0.0.0.1_spManagePartitions.sql, which a new installation runs (as noted
+-- under version 3.14.0.0 above, this script does not carry that function).
+-- DBPartitionInfo2's key and index were in this script up to version 3.5.0.0 and
+-- are again; an installation through the upgrade scripts always had them.
+-- The merges of the nine partitioned tables with keys tables (spMerge_stg_ChargeEvents2,
+-- spMerge_stg_DriverChanges2, spMerge_stg_DutyStatusLogs2, spMerge_stg_DVIRLogs2,
+-- spMerge_stg_DVIRDefects2, spMerge_stg_DVIRDefectRemarks2,
+-- spMerge_stg_ExceptionEvents2, spMerge_stg_FuelAndEnergyUsed2 and
+-- spMerge_stg_ShipmentLogs2), in place above, find a record whose partition key
+-- changed through its table's keys table, and delete its old version by its full
+-- primary key, so a batch no longer reads every partition; the DVIR merges also
+-- find and delete the defects and remarks they re-attach by their full keys.
+-- spStatusData2WithLagLeadLongLatBatch and spFaultData2WithLagLeadLongLatBatch find each
+-- device's first and last log record by two lookups rather than by aggregating every log
+-- record from the oldest unprocessed record on; the records they return are unchanged.
+-- The UnknownDriverId sentinel row (Users2 id -3), above, has FirstName 'Unknown', as in the
+-- SQL Server script; it had 'No'.
+-- vwStatsForLevel1DBMaintenance and vwStatsForLevel2DBMaintenance, above, leave out the
+-- tables whose names begin with stg_ (the staging tables), which each merge empties, so
+-- Level 1 maintenance no longer analyzes or vacuums them and Level 2 no longer rebuilds
+-- their indexes.
+-- PG_5.3.0.0_Upgrade.sql applies the same changes to an existing database, and
+-- makes active again any sentinel row an earlier version marked deleted.
+-- ExceptionEvents2 keeps each event's rule GeotabId in the new column "RuleGeotabId",
+-- and spMerge_stg_ExceptionEvents2 writes it. An event merged before its rule reaches
+-- Rules2 is saved with a null "RuleId"; the merge records its rule in the new table
+-- ExceptionEvents2PendingRules, and the new function spResolveExceptionEvents2RuleIds,
+-- which the adapter runs after each merge, fills in the "RuleId" once the rule is in
+-- Rules2 - all in place above. The partial index that function reads is created here,
+-- after version 3.12.0.0 made "RuleId", which its predicate names, nullable, as the SQL
+-- Server script does.
+CREATE INDEX "IX_ExceptionEvents2_RuleGeotabId_Filtered" ON ONLY public."ExceptionEvents2" USING btree ("RuleGeotabId") WHERE (("RuleId" IS NULL) AND ("RuleGeotabId" IS NOT NULL));
+
+-- [START] Keys tables of the partitioned tables with merges
+-- Each partitioned table that the adapter writes through a merge has a keys table,
+-- keys_<table>, holding the id and the partition key of every row. The merge finds a
+-- record whose partition key changed (a "mover") with one primary-key lookup there,
+-- rather than by reading every partition for its id; PostgreSQL has no index across
+-- partitions. Triggers on the partitioned table keep the keys table current for every
+-- INSERT, DELETE and TRUNCATE through the table, and refuse an UPDATE of the partition
+-- key. A key left behind (by a DETACH or DROP of a partition, say) is harmless. A row
+-- without its key is not: rows written straight into a partition, with the triggers
+-- disabled, or brought in by ATTACH PARTITION get no key, and a merge would then keep
+-- a mover's old version. The merges refuse to run while the triggers are disabled.
+-- The adapter's README says how to re-sync a keys table after an ATTACH PARTITION.
+
+-- Shared by the keys tables' triggers. Each trigger passes its keys table and the
+-- partition key column as arguments: TG_ARGV[0] and TG_ARGV[1].
+CREATE FUNCTION public."fnKeys_AfterInsert"() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+    AS $$
+-- ==========================================================================================
+-- Description:
+--   Statement-level AFTER INSERT trigger on a partitioned table: records the id and
+--   partition key of every inserted row in the table's keys table. A row already
+--   recorded under another key gets the new one. If one statement inserts an id
+--   under two keys, the later key is kept.
+--   Runs with its owner's rights (SECURITY DEFINER), so that a role allowed to write
+--   the table keeps its keys without any right on the keys table.
+-- ==========================================================================================
+BEGIN
+    -- Only as the keys trigger of its own table, so that its owner's rights reach
+    -- nothing else.
+    IF TG_TABLE_SCHEMA <> 'public' OR TG_ARGV[0] IS DISTINCT FROM 'keys_' || TG_TABLE_NAME THEN
+        RAISE EXCEPTION '% may only be the keys trigger of a table in public, writing that table''s keys table.',
+            TG_NAME;
+    END IF;
+    EXECUTE format(
+        'INSERT INTO public.%1$I AS k ("id", %2$I) '
+        'SELECT DISTINCT ON (n."id") n."id", n.%2$I FROM "NewRows" n ORDER BY n."id", n.%2$I DESC '
+        'ON CONFLICT ("id") DO UPDATE SET %2$I = EXCLUDED.%2$I '
+        'WHERE k.%2$I IS DISTINCT FROM EXCLUDED.%2$I',
+        TG_ARGV[0], TG_ARGV[1]);
+    RETURN NULL;
+END;
+$$;
+
+ALTER FUNCTION public."fnKeys_AfterInsert"() OWNER TO geotabadapter_client;
+GRANT EXECUTE ON FUNCTION public."fnKeys_AfterInsert"() TO geotabadapter_client;
+REVOKE ALL ON FUNCTION public."fnKeys_AfterInsert"() FROM PUBLIC;
+
+CREATE FUNCTION public."fnKeys_AfterDelete"() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+    AS $$
+-- ==========================================================================================
+-- Description:
+--   Statement-level AFTER DELETE trigger on a partitioned table: removes the keys of
+--   the deleted rows from the table's keys table.
+--   Runs with its owner's rights (SECURITY DEFINER), so that a role allowed to write
+--   the table keeps its keys without any right on the keys table.
+-- ==========================================================================================
+BEGIN
+    -- Only as the keys trigger of its own table, so that its owner's rights reach
+    -- nothing else.
+    IF TG_TABLE_SCHEMA <> 'public' OR TG_ARGV[0] IS DISTINCT FROM 'keys_' || TG_TABLE_NAME THEN
+        RAISE EXCEPTION '% may only be the keys trigger of a table in public, writing that table''s keys table.',
+            TG_NAME;
+    END IF;
+    EXECUTE format(
+        'DELETE FROM public.%1$I AS k USING "OldRows" o '
+        'WHERE k."id" = o."id" AND k.%2$I = o.%2$I',
+        TG_ARGV[0], TG_ARGV[1]);
+    RETURN NULL;
+END;
+$$;
+
+ALTER FUNCTION public."fnKeys_AfterDelete"() OWNER TO geotabadapter_client;
+GRANT EXECUTE ON FUNCTION public."fnKeys_AfterDelete"() TO geotabadapter_client;
+REVOKE ALL ON FUNCTION public."fnKeys_AfterDelete"() FROM PUBLIC;
+
+CREATE FUNCTION public."fnKeys_AfterTruncate"() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+    AS $$
+-- ==========================================================================================
+-- Description:
+--   Statement-level AFTER TRUNCATE trigger on a partitioned table: empties the table's
+--   keys table.
+--   Runs with its owner's rights (SECURITY DEFINER), so that a role allowed to write
+--   the table keeps its keys without any right on the keys table.
+-- ==========================================================================================
+BEGIN
+    -- Only as the keys trigger of its own table, so that its owner's rights reach
+    -- nothing else.
+    IF TG_TABLE_SCHEMA <> 'public' OR TG_ARGV[0] IS DISTINCT FROM 'keys_' || TG_TABLE_NAME THEN
+        RAISE EXCEPTION '% may only be the keys trigger of a table in public, writing that table''s keys table.',
+            TG_NAME;
+    END IF;
+    EXECUTE format('TRUNCATE TABLE public.%I', TG_ARGV[0]);
+    RETURN NULL;
+END;
+$$;
+
+ALTER FUNCTION public."fnKeys_AfterTruncate"() OWNER TO geotabadapter_client;
+GRANT EXECUTE ON FUNCTION public."fnKeys_AfterTruncate"() TO geotabadapter_client;
+REVOKE ALL ON FUNCTION public."fnKeys_AfterTruncate"() FROM PUBLIC;
+
+CREATE FUNCTION public."fnKeys_BeforeKeyUpdate"() RETURNS trigger
+    LANGUAGE plpgsql SECURITY INVOKER
+    AS $$
+-- ==========================================================================================
+-- Description:
+--   Row-level BEFORE UPDATE OF <partition key> trigger: refuses an UPDATE that changes
+--   a row's partition key. The keys table could not follow such an update (an UPDATE
+--   that moves a row to another partition fires no row-level AFTER UPDATE trigger on
+--   the table), and a merge would then keep the row's old version. The merges change a
+--   partition key by deleting the old version and inserting the new one.
+-- ==========================================================================================
+BEGIN
+    IF NOT (to_jsonb(NEW) ? TG_ARGV[1]) THEN
+        RAISE EXCEPTION 'The keys trigger % on % names a column, %, that the table does not have.',
+            TG_NAME, TG_TABLE_NAME, TG_ARGV[1];
+    END IF;
+    IF (to_jsonb(NEW) -> TG_ARGV[1]) IS DISTINCT FROM (to_jsonb(OLD) -> TG_ARGV[1]) THEN
+        RAISE EXCEPTION 'An UPDATE may not change %.%: delete the row and insert it again instead.',
+            substr(TG_ARGV[0], 6), TG_ARGV[1]
+            USING ERRCODE = 'feature_not_supported';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+ALTER FUNCTION public."fnKeys_BeforeKeyUpdate"() OWNER TO geotabadapter_client;
+GRANT EXECUTE ON FUNCTION public."fnKeys_BeforeKeyUpdate"() TO geotabadapter_client;
+REVOKE ALL ON FUNCTION public."fnKeys_BeforeKeyUpdate"() FROM PUBLIC;
+
+CREATE FUNCTION public."fnKeys_AssertMaintained"("TableName" text) RETURNS void
+    LANGUAGE plpgsql SECURITY INVOKER
+    AS $$
+-- ==========================================================================================
+-- Description:
+--   Called by a merge before it relies on a keys table. Raises an error unless the
+--   table's keys are being maintained: its four keys triggers exist and are enabled,
+--   on every partition too for the row-level one, and the session's
+--   session_replication_role is "origin" (in "replica" mode the triggers do not fire).
+-- ==========================================================================================
+DECLARE
+    "EnabledCount" integer;
+    "DisabledClones" integer;
+BEGIN
+    IF current_setting('session_replication_role') <> 'origin' THEN
+        RAISE EXCEPTION 'The keys of % are not maintained while session_replication_role is %; set it to origin.',
+            "TableName", current_setting('session_replication_role')
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+
+    SELECT count(*) INTO "EnabledCount"
+    FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = format('public.%I', "TableName")::regclass
+      AND t.tgname IN ('TR_' || "TableName" || '_Keys_AfterInsert', 'TR_' || "TableName" || '_Keys_AfterDelete',
+                       'TR_' || "TableName" || '_Keys_AfterTruncate', 'TR_' || "TableName" || '_Keys_BeforeKeyUpdate')
+      AND t.tgenabled IN ('O', 'A');
+
+    IF "EnabledCount" <> 4 THEN
+        RAISE EXCEPTION 'The keys triggers on % are missing or disabled (% of 4 enabled); enable them, then re-sync keys_% as the upgrade guide describes.',
+            "TableName", "EnabledCount", "TableName"
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+
+    -- The row-level trigger is cloned onto each partition, and a clone can be
+    -- disabled on its own.
+    SELECT count(*) INTO "DisabledClones"
+    FROM pg_catalog.pg_trigger p
+    JOIN pg_catalog.pg_trigger c ON c.tgparentid = p.oid
+    WHERE p.tgrelid = format('public.%I', "TableName")::regclass
+      AND p.tgname = 'TR_' || "TableName" || '_Keys_BeforeKeyUpdate'
+      AND c.tgenabled NOT IN ('O', 'A');
+
+    IF "DisabledClones" > 0 THEN
+        RAISE EXCEPTION 'The keys trigger TR_%_Keys_BeforeKeyUpdate is disabled on % partition(s) of %; enable it there, then re-sync keys_% as the upgrade guide describes.',
+            "TableName", "DisabledClones", "TableName", "TableName"
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+END;
+$$;
+
+ALTER FUNCTION public."fnKeys_AssertMaintained"(text) OWNER TO geotabadapter_client;
+GRANT EXECUTE ON FUNCTION public."fnKeys_AssertMaintained"(text) TO geotabadapter_client;
+REVOKE ALL ON FUNCTION public."fnKeys_AssertMaintained"(text) FROM PUBLIC;
+
+-- keys_ChargeEvents2: the id and partition key (StartTime) of every ChargeEvents2 row.
+CREATE TABLE public."keys_ChargeEvents2" (
+    "id" uuid NOT NULL,
+    "StartTime" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_ChargeEvents2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_ChargeEvents2"
+    ADD CONSTRAINT "PK_keys_ChargeEvents2" PRIMARY KEY ("id") INCLUDE ("StartTime");
+
+CREATE TRIGGER "TR_ChargeEvents2_Keys_AfterInsert" AFTER INSERT ON public."ChargeEvents2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_ChargeEvents2', 'StartTime');
+
+CREATE TRIGGER "TR_ChargeEvents2_Keys_AfterDelete" AFTER DELETE ON public."ChargeEvents2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_ChargeEvents2', 'StartTime');
+
+CREATE TRIGGER "TR_ChargeEvents2_Keys_AfterTruncate" AFTER TRUNCATE ON public."ChargeEvents2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_ChargeEvents2', 'StartTime');
+
+CREATE TRIGGER "TR_ChargeEvents2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "StartTime" ON public."ChargeEvents2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_ChargeEvents2', 'StartTime');
+
+-- keys_DriverChanges2: the id and partition key (DateTime) of every DriverChanges2 row.
+CREATE TABLE public."keys_DriverChanges2" (
+    "id" uuid NOT NULL,
+    "DateTime" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_DriverChanges2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_DriverChanges2"
+    ADD CONSTRAINT "PK_keys_DriverChanges2" PRIMARY KEY ("id") INCLUDE ("DateTime");
+
+CREATE TRIGGER "TR_DriverChanges2_Keys_AfterInsert" AFTER INSERT ON public."DriverChanges2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_DriverChanges2', 'DateTime');
+
+CREATE TRIGGER "TR_DriverChanges2_Keys_AfterDelete" AFTER DELETE ON public."DriverChanges2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_DriverChanges2', 'DateTime');
+
+CREATE TRIGGER "TR_DriverChanges2_Keys_AfterTruncate" AFTER TRUNCATE ON public."DriverChanges2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_DriverChanges2', 'DateTime');
+
+CREATE TRIGGER "TR_DriverChanges2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "DateTime" ON public."DriverChanges2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_DriverChanges2', 'DateTime');
+
+-- keys_DutyStatusLogs2: the id and partition key (DateTime) of every DutyStatusLogs2 row.
+CREATE TABLE public."keys_DutyStatusLogs2" (
+    "id" uuid NOT NULL,
+    "DateTime" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_DutyStatusLogs2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_DutyStatusLogs2"
+    ADD CONSTRAINT "PK_keys_DutyStatusLogs2" PRIMARY KEY ("id") INCLUDE ("DateTime");
+
+CREATE TRIGGER "TR_DutyStatusLogs2_Keys_AfterInsert" AFTER INSERT ON public."DutyStatusLogs2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_DutyStatusLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_DutyStatusLogs2_Keys_AfterDelete" AFTER DELETE ON public."DutyStatusLogs2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_DutyStatusLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_DutyStatusLogs2_Keys_AfterTruncate" AFTER TRUNCATE ON public."DutyStatusLogs2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_DutyStatusLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_DutyStatusLogs2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "DateTime" ON public."DutyStatusLogs2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_DutyStatusLogs2', 'DateTime');
+
+-- keys_DVIRLogs2: the id and partition key (DateTime) of every DVIRLogs2 row.
+CREATE TABLE public."keys_DVIRLogs2" (
+    "id" uuid NOT NULL,
+    "DateTime" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_DVIRLogs2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_DVIRLogs2"
+    ADD CONSTRAINT "PK_keys_DVIRLogs2" PRIMARY KEY ("id") INCLUDE ("DateTime");
+
+CREATE TRIGGER "TR_DVIRLogs2_Keys_AfterInsert" AFTER INSERT ON public."DVIRLogs2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_DVIRLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_DVIRLogs2_Keys_AfterDelete" AFTER DELETE ON public."DVIRLogs2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_DVIRLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_DVIRLogs2_Keys_AfterTruncate" AFTER TRUNCATE ON public."DVIRLogs2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_DVIRLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_DVIRLogs2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "DateTime" ON public."DVIRLogs2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_DVIRLogs2', 'DateTime');
+
+-- keys_DVIRDefects2: the id and partition key (DVIRLogDateTime) of every DVIRDefects2 row.
+CREATE TABLE public."keys_DVIRDefects2" (
+    "id" uuid NOT NULL,
+    "DVIRLogDateTime" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_DVIRDefects2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_DVIRDefects2"
+    ADD CONSTRAINT "PK_keys_DVIRDefects2" PRIMARY KEY ("id") INCLUDE ("DVIRLogDateTime");
+
+CREATE TRIGGER "TR_DVIRDefects2_Keys_AfterInsert" AFTER INSERT ON public."DVIRDefects2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_DVIRDefects2', 'DVIRLogDateTime');
+
+CREATE TRIGGER "TR_DVIRDefects2_Keys_AfterDelete" AFTER DELETE ON public."DVIRDefects2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_DVIRDefects2', 'DVIRLogDateTime');
+
+CREATE TRIGGER "TR_DVIRDefects2_Keys_AfterTruncate" AFTER TRUNCATE ON public."DVIRDefects2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_DVIRDefects2', 'DVIRLogDateTime');
+
+CREATE TRIGGER "TR_DVIRDefects2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "DVIRLogDateTime" ON public."DVIRDefects2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_DVIRDefects2', 'DVIRLogDateTime');
+
+-- keys_DVIRDefectRemarks2: the id and partition key (DVIRLogDateTime) of every DVIRDefectRemarks2 row.
+CREATE TABLE public."keys_DVIRDefectRemarks2" (
+    "id" uuid NOT NULL,
+    "DVIRLogDateTime" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_DVIRDefectRemarks2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_DVIRDefectRemarks2"
+    ADD CONSTRAINT "PK_keys_DVIRDefectRemarks2" PRIMARY KEY ("id") INCLUDE ("DVIRLogDateTime");
+
+CREATE TRIGGER "TR_DVIRDefectRemarks2_Keys_AfterInsert" AFTER INSERT ON public."DVIRDefectRemarks2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_DVIRDefectRemarks2', 'DVIRLogDateTime');
+
+CREATE TRIGGER "TR_DVIRDefectRemarks2_Keys_AfterDelete" AFTER DELETE ON public."DVIRDefectRemarks2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_DVIRDefectRemarks2', 'DVIRLogDateTime');
+
+CREATE TRIGGER "TR_DVIRDefectRemarks2_Keys_AfterTruncate" AFTER TRUNCATE ON public."DVIRDefectRemarks2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_DVIRDefectRemarks2', 'DVIRLogDateTime');
+
+CREATE TRIGGER "TR_DVIRDefectRemarks2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "DVIRLogDateTime" ON public."DVIRDefectRemarks2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_DVIRDefectRemarks2', 'DVIRLogDateTime');
+
+-- keys_ExceptionEvents2: the id and partition key (ActiveFrom) of every ExceptionEvents2 row.
+CREATE TABLE public."keys_ExceptionEvents2" (
+    "id" uuid NOT NULL,
+    "ActiveFrom" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_ExceptionEvents2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_ExceptionEvents2"
+    ADD CONSTRAINT "PK_keys_ExceptionEvents2" PRIMARY KEY ("id") INCLUDE ("ActiveFrom");
+
+CREATE TRIGGER "TR_ExceptionEvents2_Keys_AfterInsert" AFTER INSERT ON public."ExceptionEvents2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_ExceptionEvents2', 'ActiveFrom');
+
+CREATE TRIGGER "TR_ExceptionEvents2_Keys_AfterDelete" AFTER DELETE ON public."ExceptionEvents2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_ExceptionEvents2', 'ActiveFrom');
+
+CREATE TRIGGER "TR_ExceptionEvents2_Keys_AfterTruncate" AFTER TRUNCATE ON public."ExceptionEvents2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_ExceptionEvents2', 'ActiveFrom');
+
+CREATE TRIGGER "TR_ExceptionEvents2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "ActiveFrom" ON public."ExceptionEvents2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_ExceptionEvents2', 'ActiveFrom');
+
+-- keys_FuelAndEnergyUsed2: the id and partition key (DateTime) of every FuelAndEnergyUsed2 row.
+CREATE TABLE public."keys_FuelAndEnergyUsed2" (
+    "id" uuid NOT NULL,
+    "DateTime" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_FuelAndEnergyUsed2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_FuelAndEnergyUsed2"
+    ADD CONSTRAINT "PK_keys_FuelAndEnergyUsed2" PRIMARY KEY ("id") INCLUDE ("DateTime");
+
+CREATE TRIGGER "TR_FuelAndEnergyUsed2_Keys_AfterInsert" AFTER INSERT ON public."FuelAndEnergyUsed2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_FuelAndEnergyUsed2', 'DateTime');
+
+CREATE TRIGGER "TR_FuelAndEnergyUsed2_Keys_AfterDelete" AFTER DELETE ON public."FuelAndEnergyUsed2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_FuelAndEnergyUsed2', 'DateTime');
+
+CREATE TRIGGER "TR_FuelAndEnergyUsed2_Keys_AfterTruncate" AFTER TRUNCATE ON public."FuelAndEnergyUsed2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_FuelAndEnergyUsed2', 'DateTime');
+
+CREATE TRIGGER "TR_FuelAndEnergyUsed2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "DateTime" ON public."FuelAndEnergyUsed2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_FuelAndEnergyUsed2', 'DateTime');
+
+-- keys_ShipmentLogs2: the id and partition key (DateTime) of every ShipmentLogs2 row.
+CREATE TABLE public."keys_ShipmentLogs2" (
+    "id" uuid NOT NULL,
+    "DateTime" timestamp without time zone NOT NULL
+);
+
+ALTER TABLE public."keys_ShipmentLogs2" OWNER TO geotabadapter_client;
+
+ALTER TABLE ONLY public."keys_ShipmentLogs2"
+    ADD CONSTRAINT "PK_keys_ShipmentLogs2" PRIMARY KEY ("id") INCLUDE ("DateTime");
+
+CREATE TRIGGER "TR_ShipmentLogs2_Keys_AfterInsert" AFTER INSERT ON public."ShipmentLogs2"
+    REFERENCING NEW TABLE AS "NewRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterInsert"('keys_ShipmentLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_ShipmentLogs2_Keys_AfterDelete" AFTER DELETE ON public."ShipmentLogs2"
+    REFERENCING OLD TABLE AS "OldRows"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterDelete"('keys_ShipmentLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_ShipmentLogs2_Keys_AfterTruncate" AFTER TRUNCATE ON public."ShipmentLogs2"
+    FOR EACH STATEMENT EXECUTE FUNCTION public."fnKeys_AfterTruncate"('keys_ShipmentLogs2', 'DateTime');
+
+CREATE TRIGGER "TR_ShipmentLogs2_Keys_BeforeKeyUpdate" BEFORE UPDATE OF "DateTime" ON public."ShipmentLogs2"
+    FOR EACH ROW EXECUTE FUNCTION public."fnKeys_BeforeKeyUpdate"('keys_ShipmentLogs2', 'DateTime');
+-- [END] Keys tables of the partitioned tables with merges
+
+/*** [END] Version 5.3.0.0 Updates ***/
+
+
+
 /*** [START] Database Version Update ***/
 -- Insert a record into the MiddlewareVersionInfo2 table to reflect the current
 -- database version.
 INSERT INTO public."MiddlewareVersionInfo2" ("DatabaseVersion", "RecordCreationTimeUtc")
-VALUES ('5.2.0.0', timezone('UTC', NOW()));
+VALUES ('5.3.0.0', timezone('UTC', NOW()));
 /*** [END] Database Version Update ***/

@@ -1,0 +1,44 @@
+namespace MyGeotabAPIAdapter.Exceptions
+{
+    /// <summary>
+    /// A <see cref="DIGConnectionException"/> raised when a login to the DIG API has given up, and by every DIG API call made
+    /// while the helper waits for the next login. A data call that raises it has not been rejected: the records it carried
+    /// stay queued, to be sent once a login succeeds.
+    /// </summary>
+    /// <remarks>
+    /// The message is fixed, and carries no text from the DIG API. The resilience policies are matched on message text, so
+    /// upstream text could otherwise steer this exception into a retry; they exclude this type by name as well. The
+    /// failure itself is the <see cref="Exception.InnerException"/>, when there is one.
+    /// </remarks>
+    public class DIGLoginFailedException : DIGConnectionException
+    {
+        /// <summary>
+        /// Creates a new <see cref="DIGLoginFailedException"/>.
+        /// </summary>
+        /// <param name="cause">Why the last login gave up.</param>
+        public DIGLoginFailedException(LoginFailureCause cause)
+            : base(BuildMessage(cause))
+        {
+            Cause = cause;
+        }
+
+        /// <summary>
+        /// Creates a new <see cref="DIGLoginFailedException"/>.
+        /// </summary>
+        /// <param name="cause">Why the last login gave up.</param>
+        /// <param name="inner">The failure that made the login give up.</param>
+        public DIGLoginFailedException(LoginFailureCause cause, Exception inner)
+            : base(BuildMessage(cause), inner)
+        {
+            Cause = cause;
+        }
+
+        /// <summary>
+        /// Why the last login gave up.
+        /// </summary>
+        public LoginFailureCause Cause { get; }
+
+        static string BuildMessage(LoginFailureCause cause) =>
+            $"The last DIG API login failed ({(cause == LoginFailureCause.CredentialsRejected ? "credentials rejected" : "login failed")}); waiting for the next login attempt.";
+    }
+}

@@ -3,6 +3,7 @@ using MyGeotabAPIAdapter.Database.Models;
 using MyGeotabAPIAdapter.Logging;
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace MyGeotabAPIAdapter
@@ -64,8 +65,9 @@ namespace MyGeotabAPIAdapter
         /// <summary>
         /// Indicates whether the MyGeotab API is accessible.
         /// </summary>
+        /// <param name="cancellationToken">Ends the check with an <see cref="OperationCanceledException"/> rather than a result; used when the adapter stops.</param>
         /// <returns></returns>
-        Task<bool> IsMyGeotabAccessibleAsync();
+        Task<bool> IsMyGeotabAccessibleAsync(CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Indicates whether the specified <see cref="StateReason"/> is currently active.

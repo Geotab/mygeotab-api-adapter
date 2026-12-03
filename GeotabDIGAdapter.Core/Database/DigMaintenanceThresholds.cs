@@ -84,9 +84,20 @@ namespace MyGeotabAPIAdapter.Database
 
         /// <summary>
         /// PostgreSQL Level 2. An index is reindexed where its free space exceeds this RATIO (0..1) of its size - and it is
-        /// larger than <see cref="PG_ReindexThreshold_IndexSizeBytes"/>. The view applies no threshold of its own.
+        /// larger than <see cref="PG_ReindexThreshold_IndexSizeBytes"/>. The view applies no threshold to its rows: it returns
+        /// every valid gda B-tree index (the only kind the adapter creates), and measures with pgstattuple only those
+        /// above <see cref="PG_Level2MeasureCutoff_BloatRatio"/>.
         /// </summary>
         public const double PG_ReindexThreshold_BloatRatio = 0.3;
+
+        /// <summary>
+        /// PostgreSQL Level 2. The view measures an index with pgstattuple, which reads the whole index, only where its estimate
+        /// of the bloat ratio from the catalog, designed to err high, exceeds this RATIO (0..1), or where it can make no
+        /// estimate. Every other row carries the estimate, and is never rebuilt. This MUST be at or below
+        /// <see cref="PG_ReindexThreshold_BloatRatio"/>: an index whose ratio lay between the two would carry its estimate, never
+        /// be measured, and so never be reindexed. The view holds the same literal, and a unit test checks both.
+        /// </summary>
+        public const double PG_Level2MeasureCutoff_BloatRatio = 0.25;
 
         /// <summary>
         /// PostgreSQL Level 2. An index is reindexed only when it is larger than this many BYTES.

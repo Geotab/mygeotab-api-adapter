@@ -27,6 +27,10 @@ GO
 --BEGIN TRANSACTION;
 
 --BEGIN TRY
+--    -- Step 0: If the Cloud Analytics Publisher's gcap schema is installed, reset it first. The reset
+--    -- refuses while the publisher is running, which rolls the whole clear back before anything is deleted.
+--    IF SCHEMA_ID(N'gcap') IS NOT NULL EXEC [gcap].[spResetForAdapterClear];
+
 --    -- Step 1: Capture foreign key constraints (Restricted to dbo schema)
 --    DECLARE @sqlDrop NVARCHAR(MAX) = N'';
 --    DECLARE @sqlCreate NVARCHAR(MAX) = N'';
@@ -77,6 +81,7 @@ GO
 --    truncate table [dbo].[DriverChanges2];
 --    truncate table [dbo].[EntityMetadata2];
 --    truncate table [dbo].[ExceptionEvents2];
+--    truncate table [dbo].[ExceptionEvents2PendingRules];
 --    truncate table [dbo].[fail_DVIRDefectUpdateFailures2];
 --    truncate table [dbo].[FaultData2];
 --    truncate table [dbo].[FaultDataLocations2];

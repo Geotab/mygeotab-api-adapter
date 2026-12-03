@@ -36,13 +36,33 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
         }
 
         /// <summary>
+        /// The connection string for a new connection: for a PostgreSQL one (<paramref name="isPostgreSQL"/>), <paramref name="connectionString"/> with its command timeout raised, if it is shorter, to <see cref="DatabaseResilienceHelper.MaxTimeoutSeconds"/>; otherwise <paramref name="connectionString"/> unchanged. Npgsql applies a connection's command timeout to what has no timeout of its own - the start of a COPY, before its importer's timeout can be set, and each COMMIT and ROLLBACK - where the default of 30 seconds can be shorter than a database command is given (<see cref="DatabaseResilienceHelper.GetCommandTimeoutSeconds(int, bool)"/>), and a timeout there would end the attempt like a command's. A COMMIT on a connection that the network dropped without closing it can then wait that long; the connection string's Tcp Keepalive Time and Tcp Keepalive Interval detect such a connection sooner. Every command the adapter runs sets its own timeout. A connection string's own longer timeout, or 0 (no limit), is kept. Every connection gets the same value, so they all share one pool.
+        /// </summary>
+        /// <param name="connectionString">The connection string from the configuration.</param>
+        /// <param name="isPostgreSQL">Whether the connection is a PostgreSQL one.</param>
+        internal static string ConnectionStringWithCommandTimeout(string connectionString, bool isPostgreSQL)
+        {
+            if (isPostgreSQL == false)
+            {
+                return connectionString;
+            }
+            var connectionStringBuilder = new NpgsqlConnectionStringBuilder(connectionString);
+            if (connectionStringBuilder.CommandTimeout == 0 || connectionStringBuilder.CommandTimeout >= DatabaseResilienceHelper.MaxTimeoutSeconds)
+            {
+                return connectionString;
+            }
+            connectionStringBuilder.CommandTimeout = DatabaseResilienceHelper.MaxTimeoutSeconds;
+            return connectionStringBuilder.ConnectionString;
+        }
+
+        /// <summary>
         /// Creates, opens and returns a new <see cref="DbConnection"/>.
         /// </summary>
         /// <returns></returns>
         public async Task<DbConnection> GetOpenConnectionAsync()
         {
             connection = factory.CreateConnection();
-            connection.ConnectionString = this.connectionString;
+            connection.ConnectionString = ConnectionStringWithCommandTimeout(this.connectionString, connection is NpgsqlConnection);
             try
             {
                 await connection.OpenAsync();
@@ -62,7 +82,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
         public async Task<NpgsqlConnection> GetOpenNpgsqlConnectionAsync()
         {
             npgsqlConnection = (NpgsqlConnection)factory.CreateConnection();
-            npgsqlConnection.ConnectionString = this.connectionString;
+            npgsqlConnection.ConnectionString = ConnectionStringWithCommandTimeout(this.connectionString, true);
             try
             {
                 await npgsqlConnection.OpenAsync();

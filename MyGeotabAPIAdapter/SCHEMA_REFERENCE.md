@@ -6,6 +6,7 @@ This file is a concise, query-oriented reference to the MyGeotab API Adapter dat
 - For deployment scripts, see `MyGeotabAPIAdapter/Scripts/`.
 - **Schema**: All tables reside in the `dbo` (SQL Server) / `public` (PostgreSQL) schema within the `geotabadapterdb` database.
 - **Database user**: `geotabadapter_client`
+- **The Cloud Analytics Publisher's schema**: with publishing switched on (`AppSettings:CloudAnalyticsPublisher:EnableBatchManifest`; see the README's [Section 4.10](README.md#410-cloudanalyticspublisher)), the adapter also writes to the publisher's own schema, `gcap`, in the same database: a batch manifest row (`BatchManifest`) for each batch it commits to one of the tables the publisher reads through the manifest, which is every published table but the five small ones it publishes as whole-table snapshots (`DeviceStatusInfo2`, `DutyStatusAvailabilities2`, `DiagnosticIds2`, `DefectSeverities2` and `RepairStatuses2`); the status of each service that writes those rows (`WriterStatus`); its requests that the publisher pause for maintenance (`MaintenanceRequest`); a record of writes a copy of the adapter made while publishing was off (`WriterGap`); and, when it purges manifest rows that nothing has consumed, it deletes them and records what they covered (`PurgeSummary`). `gcap` and its objects are documented in the publisher's [SCHEMA_REFERENCE](../MyGeotabAPIAdapter.CloudAnalyticsPublisher/SCHEMA_REFERENCE.md), not here. With publishing off, the adapter does nothing in `gcap`.
 
 ---
 
@@ -16,7 +17,7 @@ Most tables in the adapter database have `GeotabId` and `id` columns:
 - **`id`** is the unique identifier for the record in the adapter database table.
   - In some cases, the `id` is also the value of the `GeotabId` converted to its underlying numeric value. This is done to facilitate indexes, relationships and faster query performance.
   - In other cases, the `id` is generated automatically by the adapter database and is entirely unrelated to the Geotab system.
-  - The `id` column is of the `bigint` data type. It is also indexed and defined (in combination with the `DateTime` column where applicable) as the primary key. One of its purposes is to allow downstream processes to delete records from feed data tables as part of a retention strategy while maintaining optimal performance and avoiding concurrency/contention issues that could arise if the `GeotabId` were used instead.
+  - The `id` column is of the `bigint` data type in most tables, of the `uniqueidentifier` (SQL Server) / `uuid` (PostgreSQL) type in eleven (AuditLogs2, BinaryData2, ChargeEvents2, DriverChanges2, DutyStatusLogs2, DVIRDefectRemarks2, DVIRDefects2, DVIRLogs2, ExceptionEvents2, FuelAndEnergyUsed2 and ShipmentLogs2), and `smallint` in two (DefectSeverities2 and RepairStatuses2); each table's column list gives its type. It is also indexed and defined (in combination with the table's partitioning column, where applicable: `DateTime` in most tables, `StartTime` in ChargeEvents2, `ActiveFrom` in ExceptionEvents2, `Start` in Trips2 and `DVIRLogDateTime` in DVIRDefects2 and DVIRDefectRemarks2) as the primary key. One of its purposes is to allow downstream processes to delete records from feed data tables as part of a retention strategy while maintaining optimal performance and avoiding concurrency/contention issues that could arise if the `GeotabId` were used instead.
 - **`GeotabId`** is a string representation of the unique identifier for the specific Entity object in the Geotab system; it must be used when relating objects back to the Geotab system.
 
 ---
@@ -43,11 +44,13 @@ Most tables in the adapter database have `GeotabId` and `id` columns:
 | [`DVIRLogs2`](#dvirlogs2) | Feed data | Yes | Contains data corresponding to MyGeotab [DVIRLog](https://developers.geotab.com/myGeotab/apiReference/objects/DVIRLog) objects. |
 | [`EntityMetadata2`](#entitymetadata2) | Feed data | Yes | Used to store the combination of DeviceId + DateTime + EntityType + EntityId. Each time a record is inserted into one of the FaultData2, LogRecords2 or StatusData2 tables, a corresponding record is inserted into this table. It is used by stored procedures/functions that must relate these different entities based on DateTime and DeviceId to perform location interpolation. |
 | [`ExceptionEvents2`](#exceptionevents2) | Feed data | Yes | Contains data corresponding to MyGeotab [ExceptionEvent](https://developers.geotab.com/myGeotab/apiReference/objects/ExceptionEvent) objects. |
-| [`fail_DVIRDefectUpdateFailures2`](#fail_dvirdefectupdatefailures2) | Command exceptions | No | Associated with the upd_DVIRDefectUpdates2 table. If a row is inserted into the upd_DVIRDefectUpdates2 table and it does not pass data validation checks, or if an exception occurs when the adapter attempts to execute the command, a copy of the original row will be added to this table along with the related error message in the FailureMessage column. See the [DVIRLog Manipulator](README.md#35-dvirlog-manipulator) section of the README for more information. |
+| [`ExceptionEvents2PendingRules`](#exceptionevents2pendingrules) | System info | No | A system table used by the MyGeotab API Adapter: the rules of ExceptionEvents written before the rule reached the Rules2 table, whose RuleId is filled in once it has. |
+| [`fail_DVIRDefectUpdateFailures2`](#fail_dvirdefectupdatefailures2) | Command exceptions | No | Associated with the upd_DVIRDefectUpdates2 table. If a row is inserted into the upd_DVIRDefectUpdates2 table and it does not pass data validation checks, or if an exception occurs when the adapter attempts to execute the command (other than a loss of connectivity to MyGeotab, a stop of the adapter, or an adapter database step that keeps timing out, which keep the row for a later try), a copy of the original row will be added to this table along with the related error message in the FailureMessage column. See the [DVIRLog Manipulator](README.md#35-dvirlog-manipulator) section of the README for more information. |
 | [`FaultData2`](#faultdata2) | Feed data | Yes | Contains data corresponding to MyGeotab [FaultData](https://developers.geotab.com/myGeotab/apiReference/objects/FaultData) objects. |
 | [`FaultDataLocations2`](#faultdatalocations2) | Enhanced data | Yes | Contains interpolated location data for MyGeotab [FaultData](https://developers.geotab.com/myGeotab/apiReference/objects/FaultData) objects. For each record inserted into the FaultData2 table, a corresponding record is inserted into this table. If the [EnableFaultDataLocationService](README.md#48-dataenhancementservices) setting is set to true, records in this table will be updated with location information interpolated using data from the LogRecords2 table. |
 | [`FuelAndEnergyUsed2`](#fuelandenergyused2) | Feed data | Yes | Contains data corresponding to MyGeotab [FuelAndEnergyUsed](https://developers.geotab.com/myGeotab/apiReference/objects/FuelAndEnergyUsed) objects. |
 | [`Groups2`](#groups2) | Reference data | No | Contains data corresponding to MyGeotab [Group](https://developers.geotab.com/myGeotab/apiReference/objects/Group) objects. |
+| [`keys_*`](#keys_-postgresql-only) | System info | No | PostgreSQL only. Nine tables with a "keys_" prefix (e.g. keys_ExceptionEvents2) hold the `id` and partition key of every row of the partitioned table of the same name, kept by triggers; the merge procedures use them to find a record whose partition key changed. DO NOT use or alter data in any keys_* tables. |
 | [`LocationInterpolationResultReason`](#locationinterpolationresultreason-enumeration) | Enhanced data | — | Enumeration (not a physical table). Identifies reasons why location interpolation was not possible. Referenced by `LongLatReason` in FaultDataLocations2 and StatusDataLocations2. |
 | [`LogRecords2`](#logrecords2) | Feed data | Yes | Contains data corresponding to MyGeotab [LogRecord](https://developers.geotab.com/myGeotab/apiReference/objects/LogRecord) objects. |
 | [`MiddlewareVersionInfo2`](#middlewareversioninfo2) | System info | No | A system table used by the MyGeotab API Adapter. |
@@ -58,7 +61,7 @@ Most tables in the adapter database have `GeotabId` and `id` columns:
 | [`ShipmentLogs2`](#shipmentlogs2) | Feed data | Yes | Contains data corresponding to MyGeotab [ShipmentLog](https://developers.geotab.com/myGeotab/apiReference/objects/ShipmentLog) objects. |
 | [`StatusData2`](#statusdata2) | Feed data | Yes | Contains data corresponding to MyGeotab [StatusData](https://developers.geotab.com/myGeotab/apiReference/objects/StatusData) objects. |
 | [`StatusDataLocations2`](#statusdatalocations2) | Enhanced data | Yes | Contains interpolated location data for MyGeotab [StatusData](https://developers.geotab.com/myGeotab/apiReference/objects/StatusData) objects. For each record inserted into the StatusData2 table, a corresponding record is inserted into this table. If the [EnableStatusDataLocationService](README.md#48-dataenhancementservices) setting is set to true, records in this table will be updated with location information interpolated using data from the LogRecords2 table. |
-| [`stg_*`](#staging-tables) | System info | No | Staging tables with a "stg_" prefix (e.g. stg_Devices2) are used in the cache update/refresh process for corresponding unprefixed tables of the same names (e.g. Devices2). DO NOT use or alter data in any stg_* tables. |
+| [`stg_*`](#staging-tables) | System info | No | Staging tables with a "stg_" prefix (e.g. stg_Devices2) are used to stage records before a merge procedure upserts them into the corresponding unprefixed tables of the same names (e.g. Devices2, Trips2). DO NOT use or alter data in any stg_* tables. |
 | [`Trips2`](#trips2) | Feed data | Yes | Contains data corresponding to MyGeotab [Trip](https://developers.geotab.com/myGeotab/apiReference/objects/Trip) objects. |
 | [`upd_DVIRDefectUpdates2`](#upd_dvirdefectupdates2) | Commands | No | May be used to send [DVIRDefect](https://developers.geotab.com/myGeotab/apiReference/objects/DVIRDefect) updates to the MyGeotab database with which the API Adapter is configured to communicate. See the [DVIRLog Manipulator](README.md#35-dvirlog-manipulator) section of the README for more information. |
 | [`Users2`](#users2) | Reference data | No | Contains data corresponding to MyGeotab [User](https://developers.geotab.com/myGeotab/apiReference/objects/User) objects. |
@@ -80,10 +83,10 @@ Most tables in the adapter database have `GeotabId` and `id` columns:
 | Binary data | `varbinary(max)` | `bytea` |
 | Large text | `nvarchar(max)` | `text` |
 | Unicode strings | `nvarchar(N)` | `varchar(N)` or `character varying(N)` |
-| Identity column | `bigint IDENTITY(1,1)` | `bigint GENERATED ALWAYS AS IDENTITY` |
+| Identity column | `bigint IDENTITY(1,1)` | `bigint` with a sequence default (`DEFAULT nextval(...)`, as `bigserial` creates) |
 | UUID column | `uniqueidentifier` | `uuid` |
 | Floating point | `float` | `double precision` |
-| Read-only table hint | `WITH (NOLOCK)` | *(not needed — MVCC)* |
+| Read-only table hint | `WITH (NOLOCK)`, on the insert-only feed data tables only, apart from monitoring queries such as the [SELECT Examples](#select-examples) below, where an approximate answer is acceptable (see [README section 8.2](README.md#82-using-nolock-and-read-uncommitted-sql-server)) | *(not needed — MVCC)* |
 | Call stored procedure | `EXEC dbo.spName @Param = value` | `SELECT * FROM "spName"(value)` |
 
 ---
@@ -123,6 +126,8 @@ The adapter database uses a mix of physical foreign key constraints and logical 
 | `ExceptionEvents2.DeviceId` | `Devices2.id` | FK | Device that triggered the exception |
 | `ExceptionEvents2.DriverId` | `Users2.id` | Logical | Driver during exception |
 | `ExceptionEvents2.RuleId` | `Rules2.id` | Logical | Rule that triggered the exception |
+| `ExceptionEvents2.RuleGeotabId` | `Rules2.GeotabId` | Logical | Rule that triggered the exception, by its GeotabId, whether or not the rule is in Rules2 |
+| `ExceptionEvents2PendingRules.RuleGeotabId` | `Rules2.GeotabId` | Logical | Rule not yet in Rules2 when some of its exceptions were written |
 | `fail_DVIRDefectUpdateFailures2.DVIRDefectId` | `DVIRDefects2.id` | Logical | Defect referenced by failed update |
 | `fail_DVIRDefectUpdateFailures2.DVIRDefectUpdateId` | `upd_DVIRDefectUpdates2.id` | Logical | Links failure to original update |
 | `fail_DVIRDefectUpdateFailures2.DVIRLogId` | `DVIRLogs2.id` | Logical | DVIR log referenced by failed update |
@@ -175,7 +180,7 @@ For example, `Devices2 \|\|--o{ LogRecords2` means each LogRecords2 record belon
 
 ## Feed Data Tables
 
-Records in feed data tables generally consist of data points collected using data feeds and are not modified once written to the database. These tables can accumulate vast quantities of records within short periods of time. It is highly recommended to have a data management strategy — especially for tables in this category.
+Records in feed data tables generally consist of data points collected using data feeds. Records in the insert-only feed data tables (`AuditLogs2`, `BinaryData2`, `EntityMetadata2`, `FaultData2`, `LogRecords2` and `StatusData2`) are not modified once written to the database. If MyGeotab sends a record already stored again with the same `DateTime`, it is not stored again: the row keeps the values it was first written with. A record sent again with a different `DateTime` can be stored as a second row where no index is unique on `id` alone: on PostgreSQL in `AuditLogs2`, `BinaryData2`, `FaultData2`, `LogRecords2` and `StatusData2`, and on SQL Server in `AuditLogs2` and `BinaryData2`. Records with different `id` values at the same `DeviceId` and `DateTime` are all stored, on both engines (in `LogRecords2` on SQL Server, from version 5.3.0.0: until then its index on (`DeviceId`, `DateTime`) was unique, as `UI_LogRecords2_DeviceId_DateTime`; it is now the non-unique `IX_LogRecords2_DeviceId_DateTime`). The other feed data tables are written through a [staging table](#staging-tables) and a merge procedure: when MyGeotab changes a record already written (for example, when a trip is recalculated or deleted), the merge updates the existing row, or deletes it and inserts the new version. Feed data tables can accumulate vast quantities of records within short periods of time. It is highly recommended to have a data management strategy — especially for tables in this category.
 
 ### AuditLogs2
 
@@ -323,7 +328,7 @@ Contains data corresponding to MyGeotab [DutyStatusLog](https://developers.geota
 | `UserHosRuleSet` | nvarchar(max) | text | YES | The linked UserHosRuleSet. Only used to link rulesets to log events that affect the driver's operating zone and/or cycle. (Canadian ELD) |
 | `VerifyDateTime` | datetime2(7) | timestamp | YES | The date and time the log was verified. If the log is unverified, this will not be set. |
 | `Version` | bigint | bigint | YES | The version of the entity. |
-| `RecordCreationTimeUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating when the subject record was created in this table. |
+| `RecordLastChangedUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating the last time that the subject record was updated in this table. |
 
 **PK**: (`DateTime`, `id`) — Partitioned by `DateTime`
 
@@ -443,7 +448,7 @@ Used to store the combination of DeviceId + DateTime + EntityType + EntityId. Ea
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `DeviceId` | bigint | bigint | NO | The **DeviceId** value of the corresponding record in the FaultData2, LogRecords2 or StatusData2 table (which one is dependent on **EntityType**). Also the Id of the [Device](https://developers.geotab.com/myGeotab/apiReference/objects/Device) (in the Devices2 table) associated with the subject Entity. |
 | `DateTime` | datetime2(7) | timestamp | NO | The **DateTime** value of the corresponding record in the FaultData2, LogRecords2 or StatusData2 table (which one is dependent on **EntityType**). |
 | `EntityType` | tinyint | smallint | NO | The Id of the EntityType enumeration. Indicates which table the subject record’s corresponding record resides in. **1 = LogRecord (LogRecords2). 2 = StatusData (StatusData2). 3 = FaultData (FaultData2)**. |
@@ -465,7 +470,11 @@ erDiagram
 
 ### ExceptionEvents2
 
-Contains data corresponding to MyGeotab [ExceptionEvent](https://developers.geotab.com/myGeotab/apiReference/objects/ExceptionEvent) objects.
+Contains data corresponding to MyGeotab [ExceptionEvent](https://developers.geotab.com/myGeotab/apiReference/objects/ExceptionEvent) objects. If the `TrackZoneStops` setting is `false`, ExceptionEvents of ZoneStop rules are not written to this table (see the setting's description in the adapter's README for the exceptions).
+
+An ExceptionEvent written before its Rule reached the Rules2 table (a rule created in MyGeotab after the adapter's last Rule cache update, for example) is written with a null `RuleId` and its rule's GeotabId in `RuleGeotabId`, and its rule and day are recorded in [`ExceptionEvents2PendingRules`](#exceptionevents2pendingrules). Once the rule has reached Rules2, the adapter fills in its `RuleId` (`spResolveExceptionEvents2RuleIds`) and sets its `RecordLastChangedUtc` with the next batch of ExceptionEvents it writes. Each batch fills in at most 10,000 such rows, from at most seven pending days, newest day first; a larger backlog is filled in over the batches that follow, so only while ExceptionEvents keep arriving. A rule that never reaches Rules2 (for example, a ZoneStop rule whose ExceptionEvents are still written while `TrackZoneStops` is `false`, in the cases the setting's description in the adapter's README lists) leaves its ExceptionEvents' `RuleId` null. Rows written before version 5.3.0.0 have a null `RuleGeotabId`, so a null `RuleId` among them is not filled in.
+
+On SQL Server, the filtered index `IX_ExceptionEvents2_RuleGeotabId_Filtered` means that any statement that inserts, updates or deletes rows of this table must run with `QUOTED_IDENTIFIER` ON (and the other settings a filtered index needs, which are the defaults of the adapter's driver and of SSMS); `sqlcmd` needs `-I`. The adapter's own statements meet this, so it concerns only scripts and jobs of your own. The location tables' filtered indexes already ask the same.
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
@@ -478,10 +487,11 @@ Contains data corresponding to MyGeotab [ExceptionEvent](https://developers.geot
 | `DriverId` | bigint | bigint | YES | The Id of the [Driver](https://developers.geotab.com/myGeotab/apiReference/objects/Driver) (corresponding to the Id in the Users2 table) associated with the subject ExceptionEvent. |
 | `DurationTicks` | bigint | bigint | YES | The duration of the ExceptionEvent as measured in ticks. A tick is equal to 100 nanoseconds or one ten-millionth of a second. There are 10,000 ticks in a millisecond and 10 million ticks in a second. |
 | `LastModifiedDateTime` | datetime2(7) | timestamp | YES | The last time this ExceptionEvent was updated (in the MyGeotab database). |
-| `RuleId` | bigint | bigint | YES | The Id of the [Rule](https://developers.geotab.com/myGeotab/apiReference/objects/Rule) (corresponding to the Id in the Rules2 table) associated with the subject ExceptionEvent. |
+| `RuleId` | bigint | bigint | YES | The Id of the [Rule](https://developers.geotab.com/myGeotab/apiReference/objects/Rule) (corresponding to the Id in the Rules2 table) associated with the subject ExceptionEvent. Null while the Rule is not in the Rules2 table; filled in once it is, with the batches of ExceptionEvents that follow (see above). |
 | `State` | int | integer | YES | The [ExceptionEventState](https://developers.geotab.com/myGeotab/apiReference/objects/ExceptionEventState) of the subject ExceptionEvent. **0 = Valid. 1 = Invalid. 2 = Dismissed**. |
 | `Version` | bigint | bigint | YES | The version of the entity. |
 | `RecordLastChangedUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating the last time that the subject record was updated in this table. |
+| `RuleGeotabId` | nvarchar(50) | varchar(50) | YES | The GeotabId of the [Rule](https://developers.geotab.com/myGeotab/apiReference/objects/Rule) associated with the subject ExceptionEvent (`NoRuleId` for NoRule), whether or not the Rule is in the Rules2 table. Null for rows written before version 5.3.0.0. |
 
 **PK**: (`ActiveFrom`, `id`) — Partitioned by `ActiveFrom`
 
@@ -490,6 +500,7 @@ erDiagram
     Devices2 ||--o{ ExceptionEvents2 : "DeviceId"
     Users2 o|..o{ ExceptionEvents2 : "DriverId (logical)"
     Rules2 o|..o{ ExceptionEvents2 : "RuleId (logical)"
+    Rules2 o|..o{ ExceptionEvents2PendingRules : "RuleGeotabId (logical)"
 ```
 
 [↑ Table Inventory](#table-inventory)
@@ -507,7 +518,7 @@ Contains data corresponding to MyGeotab [FaultData](https://developers.geotab.co
 | `ControllerId` | nvarchar(100) | varchar(100) | NO | The Id of the [Controller](https://developers.geotab.com/myGeotab/apiReference/objects/Controller) related to the fault code; if applicable. |
 | `ControllerName` | nvarchar(255) | varchar(255) | YES | The Name of the [Controller](https://developers.geotab.com/myGeotab/apiReference/objects/Controller) related to the fault code; if applicable. |
 | `Count` | int | integer | NO | The number of times the fault occurred. |
-| `DateTime` | datetime2(7) | timestamp | NO | The date and time at which the event occurred. |
+| `DateTime` | datetime2(7) | timestamp(4) | NO | The date and time at which the event occurred. |
 | `DeviceId` | bigint | bigint | NO | The Id of the [Device](https://developers.geotab.com/myGeotab/apiReference/objects/Device) (in the Devices2 table) associated with the subject FaultData. |
 | `DiagnosticId` | bigint | bigint | NO | The Id of the [Diagnostic](https://developers.geotab.com/myGeotab/apiReference/objects/Diagnostic) (in the DiagnosticIds2 table) associated with the subject FaultData. |
 | `DismissDateTime` | datetime2(7) | timestamp | YES | The date and time that the fault was dismissed. |
@@ -664,8 +675,8 @@ Contains data corresponding to MyGeotab [Trip](https://developers.geotab.com/myG
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
-| `GeotabId` | nvarchar(50) | varchar(50) | NO | The unique identifier for the Entity in the Geotab system. * **NOTE** : Unlike other entities, with Trips, the GeotabId **changes** each time a Trip is updated. As such, it cannot be used as a unique identifier for Trips. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `GeotabId` | nvarchar(50) | varchar(50) | NO | The unique identifier for the Entity in the Geotab system. * **NOTE** : Unlike other entities, with Trips, the GeotabId **changes** each time a Trip is updated. As such, it cannot be used as a unique identifier for Trips. The column holds the Id of the latest version of the Trip that MyGeotab sent: from version 5.3.0.0, a change of GeotabId alone updates the row on both engines, where SQL Server used to keep the earlier Id until another column changed. |
 | `AfterHoursDistance` | real | real | YES | The distance the vehicle was driven after work hours (in km). |
 | `AfterHoursDrivingDurationTicks` | bigint | bigint | YES | The duration the vehicle was driven after work hours as measured in ticks. A tick is equal to 100 nanoseconds or one ten-millionth of a second. There are 10,000 ticks in a millisecond and 10 million ticks in a second. |
 | `AfterHoursEnd` | bit | boolean | YES | Whether the trip ends after hours. |
@@ -696,7 +707,7 @@ Contains data corresponding to MyGeotab [Trip](https://developers.geotab.com/myG
 | `WorkStopDurationTicks` | bigint | bigint | YES | The duration the vehicle was stopped during work hours as measured in ticks. A tick is equal to 100 nanoseconds or one ten-millionth of a second. There are 10,000 ticks in a millisecond and 10 million ticks in a second. |
 | `EngineHours` | float | double precision | YES | A value indicating the engine hours as of the end of the trip (measured **in seconds**). |
 | `Odometer` | float | double precision | YES | MyGeotab's odometer estimate for the vehicle as of the end of the trip (**in meters**; NULL for trips loaded before schema version 4.1.0.0 introduced the column). The value is computed server-side and carries no indicator of its source: for vehicles not reporting an engine-bus odometer (shown as "(now using GPS)" in the MyGeotab UI), it is GPS-derived. This is the only continuously-updating odometer value available in the adapter database — see [Odometer-type diagnostics and source detection](#odometer-type-diagnostics-and-source-detection) under StatusData2. |
-| `EntityStatus` | int | integer | NO | Indicates whether the subject corresponding object is active or deleted in the MyGeotab database. **1 = Active. 0 = Deleted**. |
+| `EntityStatus` | int | integer | NO | Indicates whether the trip is active or deleted in the MyGeotab database. **1 = Active. 0 = Deleted**. From version 5.3.0.0, the adapter sets 0 when MyGeotab deletes a trip, and `DeletedDateTime` holds when it was deleted. A trip deleted before the upgrade keeps 1 until MyGeotab sends it again, so to exclude every deleted trip, filter on `DeletedDateTime IS NULL`. |
 | `RecordLastChangedUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating the last time that the subject record was updated in this table. |
 
 **PK**: PostgreSQL (`Start`, `id`); SQL Server (`id`) — Partitioned by `Start`
@@ -734,7 +745,7 @@ Contains data corresponding to MyGeotab [Device](https://developers.geotab.com/m
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint | bigint | NO | The unique identifier for the record in this table. * **NOTE** : This is also the **GeotabId** converted to its underlying numeric value. * **NOTE** : **-1** = **NoDeviceId** |
+| `id` | bigint | bigint | NO | The unique identifier for the record in this table. * **NOTE** : This is also the **GeotabId** converted to its underlying numeric value. * **NOTE** : **-1** = **NoDeviceId**. A sentinel row the adapter inserts; always active (`EntityStatus` 1), so counts of active rows include it. |
 | `GeotabId` | nvarchar(50) | varchar(50) | NO | The unique identifier for the Entity in the Geotab system. |
 | `ActiveFrom` | datetime2(7) | timestamp | YES | The date the device is active from. |
 | `ActiveTo` | datetime2(7) | timestamp | YES | The date the device is active to. |
@@ -794,7 +805,7 @@ Contains data corresponding to MyGeotab [Diagnostic](https://developers.geotab.c
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `GeotabGUIDString` | nvarchar(100) | varchar(100) | NO | The underlying Globally Unique Identifier (GUID) of the Diagnostic. In the event that the GeotabId changes as a result of the assignment of a KnownId, this GeotabGUID will remain unchanged and can be used for reconciliation of Diagnostic Ids in any downstream integrations. |
 | `GeotabId` | nvarchar(100) | varchar(100) | NO | The unique identifier for the Entity in the Geotab system. |
 | `HasShimId` | bit | boolean | NO | Indicates whether the Diagnostic is one that has a KnownId on the MyGeotab server side, but is unknown in the MyGeotab.NET API client (Geotab.Checkmate.ObjectModel NuGet package) used at the time of download. |
@@ -816,7 +827,7 @@ Contains data corresponding to MyGeotab [Diagnostic](https://developers.geotab.c
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `GeotabId` | nvarchar(100) | varchar(100) | NO | The unique identifier for the Entity in the Geotab system. |
 | `GeotabGUIDString` | nvarchar(100) | varchar(100) | NO | The underlying Globally Unique Identifier (GUID) of the Diagnostic. In the event that the GeotabId changes as a result of the assignment of a KnownId, this GeotabGUID will remain unchanged and can be used for reconciliation of Diagnostic Ids in any downstream integrations. |
 | `HasShimId` | bit | boolean | NO | Indicates whether the Diagnostic is one that has a KnownId on the MyGeotab server side, but is unknown in the MyGeotab.NET API client (Geotab.Checkmate.ObjectModel NuGet package) used at the time of download. |
@@ -878,7 +889,7 @@ Contains data corresponding to MyGeotab [Group](https://developers.geotab.com/my
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `GeotabId` | nvarchar(50) | varchar(50) | NO | The unique identifier for the specific Entity object in the Geotab system. |
 | `Children` | nvarchar(max) | text | YES | The GeotabIds of any direct children of the subject Group. Presented in the form of a JSON array (e.g. [{"id":"b3D88"},{"id":"b5F70"},{"id":"b2718"}]). |
 | `Color` | nvarchar(50) | varchar(50) | YES | The color used to render assets in the subject Group in the MyGeotab user interface. Presented in JSON format (e.g. {"a":255,"b":0,"g":0,"r":0}). |
@@ -907,16 +918,16 @@ Represents the list of values in the MyGeotab [RepairStatusType](https://develop
 
 ### Rules2
 
-Contains data corresponding to MyGeotab [Rule](https://developers.geotab.com/myGeotab/apiReference/objects/Rule) objects.
+Contains data corresponding to MyGeotab [Rule](https://developers.geotab.com/myGeotab/apiReference/objects/Rule) objects. If the `TrackZoneStops` setting is `false`, ZoneStop rules are not written to this table.
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. * **NOTE** : **-1** = **NoRuleId**. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. * **NOTE** : **-1** = **NoRuleId**. A sentinel row the adapter inserts; always active (`EntityStatus` 1), so counts of active rows include it. |
 | `GeotabId` | nvarchar(50) | varchar(50) | NO | The unique identifier for the Entity in the Geotab system. |
 | `ActiveFrom` | datetime2(7) | timestamp | YES | Start date and time of the Rule's notification activity period. |
 | `ActiveTo` | datetime2(7) | timestamp | YES | End date and time of the Rule's notification activity period. |
 | `BaseType` | nvarchar(50) | varchar(50) | YES | The [ExceptionRuleBaseType](https://developers.geotab.com/myGeotab/apiReference/objects/ExceptionRuleBaseType) of the Rule. |
-| `Comment` | nvarchar(max) | text | YES | Free text field where any user information can be stored and referenced for this entity. |
+| `Comment` | nvarchar(max) | varchar | YES | Free text field where any user information can be stored and referenced for this entity. |
 | `Condition` | nvarchar(max) | text | YES | The hierarchical tree of Condition(s) defining the logic of a Rule. A Rule should have one or more conditions in its tree. Presented in JSON form. |
 | `Groups` | nvarchar(max) | text | YES | The list of [Group](https://developers.geotab.com/myGeotab/apiReference/objects/Group) (s) the subject entity belongs to. Presented in the form of a JSON array (e.g. [{"id":"b1769"},{"id":"b2858"}]). Group Ids in this list correspond with GeotabId values in the Groups2 table. |
 | `Name` | nvarchar(255) | varchar(255) | YES | The name of the rule entity that uniquely identifies it and is used when displaying this entity. |
@@ -934,14 +945,14 @@ Contains data corresponding to MyGeotab [User](https://developers.geotab.com/myG
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint | bigint | NO | The unique identifier for the record in this table. * **NOTE** : This is also the **GeotabId** converted to its underlying numeric value. * **NOTE** : **-1** = **NoUserId**, **-2** = **NoDriverId**, **-3** = **UnknownDriverId**. |
+| `id` | bigint | bigint | NO | The unique identifier for the record in this table. * **NOTE** : This is also the **GeotabId** converted to its underlying numeric value. * **NOTE** : **-1** = **NoUserId**, **-2** = **NoDriverId**, **-3** = **UnknownDriverId**. Sentinel rows the adapter inserts; always active (`EntityStatus` 1), so counts of active rows include them. |
 | `GeotabId` | nvarchar(50) | varchar(50) | NO | The unique identifier for the Entity in the Geotab system. |
 | `ActiveFrom` | datetime2(7) | timestamp | NO | The date the user is active from. |
 | `ActiveTo` | datetime2(7) | timestamp | NO | The date the user is active to. |
 | `CompanyGroups` | nvarchar(max) | text | YES | The list of [Group](https://developers.geotab.com/myGeotab/apiReference/objects/Group) (s) the subject entity belongs to. Presented in the form of a JSON array (e.g. [{"id":"b834"},{"id":"b9b1"}]). Group Ids in this list correspond with **GeotabId** values in the Groups table. |
 | `EmployeeNo` | nvarchar(50) | varchar(50) | YES | The employee number or external identifier. |
 | `FirstName` | nvarchar(255) | varchar(255) | YES | The first name of the user. |
-| `HosRuleSet` | nvarchar(max) | text | YES | The HosRuleSet the user follows. **Default: None**. |
+| `HosRuleSet` | nvarchar(max) | varchar | YES | The HosRuleSet the user follows. **Default: None**. |
 | `IsDriver` | bit | boolean | NO | Indicates whether the user is classified as a driver. |
 | `LastAccessDate` | datetime2(7) | timestamp | YES | A timestamp, in Coordinated Universal Time (UTC), indicating the last time that the subject user accessed the MyGeotab system. |
 | `LastName` | nvarchar(255) | varchar(255) | YES | The last name of the user. |
@@ -960,7 +971,7 @@ Contains data corresponding to MyGeotab [Zone](https://developers.geotab.com/myG
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint | bigint | NO | The unique identifier for the record in this table. * **NOTE** : This is also the **GeotabId** converted to its underlying numeric value. * **NOTE** : **-1** = **NoZoneId**. |
+| `id` | bigint | bigint | NO | The unique identifier for the record in this table. * **NOTE** : This is also the **GeotabId** converted to its underlying numeric value. * **NOTE** : **-1** = **NoZoneId**. A sentinel row the adapter inserts; always active (`EntityStatus` 1), so counts of active rows include it. |
 | `GeotabId` | nvarchar(100) | varchar(100) | NO | The unique identifier for the Entity in the Geotab system. |
 | `ActiveFrom` | datetime2(7) | timestamp | YES | The date the zone is active from. |
 | `ActiveTo` | datetime2(7) | timestamp | YES | The date the zone is active to. |
@@ -973,7 +984,7 @@ Contains data corresponding to MyGeotab [Zone](https://developers.geotab.com/myG
 | `MustIdentifyStops` | bit | boolean | YES | Indicates whether this zone name must be shown when devices stop in this zone. If true, a "zone stop rule" (Rule with BaseType: ZoneStop) will automatically be created for this zone. This is to facilitate reporting on zone stops. The rule is not visible via the MyGeotab UI. |
 | `Name` | nvarchar(255) | varchar(255) | NO | The name of this entity that uniquely identifies it and is used when displaying this entity. |
 | `Points` | nvarchar(max) | text | YES | The list of points (see [Coordinate](https://developers.geotab.com/myGeotab/apiReference/objects/Coordinate)) that make up the zone. A zone should be closed (i.e. the first point should consist of the same set of coordinates as the last point). JSON array of X/Y coordinate pairs. |
-| `ZoneTypeIds` | nvarchar(max) | text | NO | The Id(s) of the [ZoneType](https://developers.geotab.com/myGeotab/apiReference/objects/ZoneType) (s) that this zone belongs to. Presented in the form of a JSON array (e.g. [{"Id":"ZoneTypeOfficeId"},{"Id":"ZoneTypeCustomerId"}]). Ids correspond to GeotabId values in the ZoneTypes2 table. |
+| `ZoneTypeIds` | nvarchar(max) | text | NO (SQL Server); YES (PostgreSQL) | The Id(s) of the [ZoneType](https://developers.geotab.com/myGeotab/apiReference/objects/ZoneType) (s) that this zone belongs to. Presented in the form of a JSON array (e.g. [{"Id":"ZoneTypeOfficeId"},{"Id":"ZoneTypeCustomerId"}]). Ids correspond to GeotabId values in the ZoneTypes2 table. |
 | `Version` | bigint | bigint | YES | The version of the entity. |
 | `EntityStatus` | int | integer | NO | Indicates whether the subject corresponding object is active or deleted in the MyGeotab database. **1 = Active. 0 = Deleted**. |
 | `RecordLastChangedUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating the last time that the subject record was updated in this table. |
@@ -993,7 +1004,7 @@ Contains data corresponding to MyGeotab [ZoneType](https://developers.geotab.com
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `GeotabId` | nvarchar(100) | varchar(100) | NO | The unique identifier for the Entity in the Geotab system. |
 | `Comment` | nvarchar(255) | varchar(255) | YES | A free text field where any user information can be stored and referenced for this entity. |
 | `Name` | nvarchar(255) | varchar(255) | NO | The name of this entity that uniquely identifies it and is used when displaying this entity. |
@@ -1018,7 +1029,7 @@ Contains interpolated location data for MyGeotab [FaultData](https://developers.
 |--------|-----------|---------|----------|-------------|
 | `id` | bigint | bigint | NO | The Id value of the corresponding record in the FaultData2 table. |
 | `DeviceId` | bigint | bigint | NO | The DeviceId value of the corresponding record in the FaultData2 table. |
-| `DateTime` | datetime2(7) | timestamp | NO | The DateTime value of the corresponding record in the FaultData2 table. This column is only included in this table for database partitioning purposes. |
+| `DateTime` | datetime2(7) | timestamp(4) | NO | The DateTime value of the corresponding record in the FaultData2 table. This column is only included in this table for database partitioning purposes. |
 | `Latitude` | float | double precision | YES | The interpolated latitude of the corresponding record in the FaultData2 table. |
 | `Longitude` | float | double precision | YES | The interpolated longitude of the corresponding record in the FaultData2 table. |
 | `Speed` | real | real | YES | The interpolated speed (in **km/h**) of the corresponding record in the FaultData2 table. |
@@ -1042,7 +1053,7 @@ erDiagram
 
 Contains interpolated location data for MyGeotab [StatusData](https://developers.geotab.com/myGeotab/apiReference/objects/StatusData) objects. For each record inserted into the StatusData2 table, a corresponding record is inserted into this table. If the [EnableStatusDataLocationService](README.md#48-dataenhancementservices) setting is set to true, records in this table will be updated with location information interpolated using data from the LogRecords2 table.
 
-Same structure as FaultDataLocations2 (id references StatusData2 instead of FaultData2).
+Same structure as FaultDataLocations2 (id references StatusData2 instead of FaultData2), except that on PostgreSQL its `DateTime` is `timestamp`, where FaultDataLocations2's is `timestamp(4)`.
 
 ```mermaid
 erDiagram
@@ -1062,8 +1073,8 @@ The LocationInterpolationResultReason enumeration is not represented in a physic
 | 2 | LeadDateTimeLessThanLagDateTime | The lead DateTime value was less than the lag DateTime value. |
 | 3 | TargetDateTimeGreaterThanLeadDateTime | The target DateTime value (for which location was to be interpolated) was greater than the lead DateTime value. |
 | 4 | TargetDateTimeLessThanLagDateTime | The target DateTime value (for which location was to be interpolated) was less than the lag DateTime value. |
-| 5 | TargetEntityDateTimeBelowMinDbLogRecord2DateTime | The target DateTime value was older than the earliest DateTime of any record in the LogRecords2 table. It is normal for devices to report some StatusData and/or FaultData before reporting any LogRecords upon initial activation. |
-| 6 | TargetEntityDateTimeBelowMinDbLogRecord2DateTimeForDevice | The target DateTime value was older than the earliest DateTime of any record in the LogRecords2 table for the subject Device. The same points noted for #5 apply here on a per-device level. |
+| 5 | TargetEntityDateTimeBelowMinDbLogRecord2DateTime | Lag and lead records were not both found in the LogRecords2 table, and the target DateTime value was older than the first LogRecords2 record at or after the oldest unprocessed record of the same type (StatusData or FaultData) of every Device that has unprocessed records of that type. It is normal for devices to report some StatusData and/or FaultData before reporting any LogRecords upon initial activation. |
+| 6 | TargetEntityDateTimeBelowMinDbLogRecord2DateTimeForDevice | Lag and lead records were not both found in the LogRecords2 table, and the target DateTime value was older than the subject Device's first LogRecords2 record at or after the oldest unprocessed record of the same type (StatusData or FaultData) of any Device. Where reason 5 also applies, it is given instead. It is normal for devices to report some StatusData and/or FaultData before their first LogRecords upon initial activation; a device that was silent for a while before the target DateTime can also give this reason. |
 
 ---
 
@@ -1077,7 +1088,7 @@ May be used to send [DVIRDefect](https://developers.geotab.com/myGeotab/apiRefer
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in the adapter database table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in the adapter database table. Entirely unrelated to the Geotab system. |
 | `DVIRLogId` | uniqueidentifier | uuid | NO | The Id of the [DVIRLog](https://developers.geotab.com/myGeotab/apiReference/objects/DVIRLog) (in the DVIRLogs2 table) with which the subject DVIRDefect is associated. |
 | `DVIRDefectId` | uniqueidentifier | uuid | NO | The Id of the [DVIRDefect](https://developers.geotab.com/myGeotab/apiReference/objects/DVIRDefect) (in the DVIRDefects2 table) that is to be updated in the Geotab system |
 | `RepairDateTimeUtc` | datetime2(7) | timestamp | YES | The date and time the DVIRDefect was repaired, in Coordinated Universal Time (UTC). |
@@ -1104,15 +1115,15 @@ erDiagram
 
 ## Command Exception Tables
 
-For each command table, there is an associated command exception table. If a row inserted into a command table does not pass data validation checks, or if an exception occurs when the adapter attempts to execute the command, a copy of the original row will be added to the command exception table along with the related error message. This assists in debugging and provides feedback that would otherwise be provided in the responses to commands issued via the MyGeotab SDK.
+For each command table, there is an associated command exception table. If a row inserted into a command table does not pass data validation checks, or if an exception occurs when the adapter attempts to execute the command (except where the row is kept for a later try, as described for each table below), a copy of the original row will be added to the command exception table along with the related error message. This assists in debugging and provides feedback that would otherwise be provided in the responses to commands issued via the MyGeotab SDK.
 
 ### fail_DVIRDefectUpdateFailures2
 
-Associated with the upd_DVIRDefectUpdates2 table. If a row is inserted into the upd_DVIRDefectUpdates2 table and it does not pass data validation checks, or if an exception occurs when the adapter attempts to execute the command, a copy of the original row in the upd_DVIRDefectUpdates2 table will be added to this table along with the related error message which will appear in the FailureMessage column. See the [DVIRLog Manipulator](README.md#35-dvirlog-manipulator) section of the README for more information.
+Associated with the upd_DVIRDefectUpdates2 table. If a row is inserted into the upd_DVIRDefectUpdates2 table and it does not pass data validation checks, or if an exception occurs when the adapter attempts to execute the command (other than a loss of connectivity to MyGeotab, a stop of the adapter, or an adapter database step that keeps timing out, which keep the row for a later try), a copy of the original row in the upd_DVIRDefectUpdates2 table will be added to this table along with the related error message which will appear in the FailureMessage column. See the [DVIRLog Manipulator](README.md#35-dvirlog-manipulator) section of the README for more information.
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in the adapter database table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in the adapter database table. Entirely unrelated to the Geotab system. |
 | `DVIRDefectUpdateId` | bigint | bigint | NO | The value of the id field for the original row in the upd_DVIRDefectUpdates2 table that resulted in the failure. |
 | `DVIRLogId` | uniqueidentifier | uuid | NO | The Id of the [DVIRLog](https://developers.geotab.com/myGeotab/apiReference/objects/DVIRLog) (in the DVIRLogs2 table) with which the subject DVIRDefect is associated. |
 | `DVIRDefectId` | uniqueidentifier | uuid | NO | The Id of the [DVIRDefect](https://developers.geotab.com/myGeotab/apiReference/objects/DVIRDefect) (in the DVIRDefects2 table) that is to be updated in the Geotab system |
@@ -1176,11 +1187,11 @@ A system table used by the MyGeotab API Adapter.
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `MaintenanceTypeId` | tinyint | smallint | NO | The unique identifier for the Entity in the Geotab system. **1 = Level1. 2 = Level2. 3 = Partition**. |
 | `StartTimeUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating when the database maintenance operation started. |
 | `EndTimeUtc` | datetime2(7) | timestamp | YES | A timestamp, in Coordinated Universal Time (UTC), indicating when the database maintenance operation completed. |
-| `Success` | bit | boolean | YES | Indicates whether the database maintenance operation completed successfully. **Default is null**. |
+| `Success` | bit | boolean | YES | Indicates whether the database maintenance operation completed successfully. Tables (Level 1) or index operations (Level 2) that failed without ending the run don't make it false: such a run is recorded as true, even when every one failed, and its completion warning in the adapter's log reports them. **Default is null**. |
 | `RecordLastChangedUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating the last time that the subject record was updated in this table. |
 
 **PK**: `id`
@@ -1189,16 +1200,30 @@ A system table used by the MyGeotab API Adapter.
 
 ### DBPartitionInfo2
 
-A system table used by the MyGeotab API Adapter. Created by `spManagePartitions` (separate script file, not in cumulative schema).
+A system table used by the MyGeotab API Adapter. `spManagePartitions` writes its one row, holding the initial partition parameters, the first time it runs. On SQL Server the table is created by the partition management script (`MSSQL_0.0.0.1_spManagePartitions.sql`), not by the cumulative schema script; on PostgreSQL it is created by the schema scripts (`PG_CumulativeSchemaCreation.sql`, or `PG_3.0.0.0_InitialSchemaCreation.sql` on the upgrade path), with an index on `RecordCreationTimeUtc`.
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `InitialMinDateTimeUTC` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating the lower DateTime boundary used for the first database partition. |
 | `InitialPartitionInterval` | nvarchar(50) | varchar(50) | NO | Indicates the time interval used for partitioning database tables and indexes. Must be **monthly**, **weekly** or **daily**. |
 | `RecordCreationTimeUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating when the subject record was inserted into this table. |
 
 **PK**: `id`
+
+[↑ Table Inventory](#table-inventory)
+
+### ExceptionEvents2PendingRules
+
+A system table used by the MyGeotab API Adapter. `spMerge_stg_ExceptionEvents2` adds a row for each rule and day of `ActiveFrom` of the ExceptionEvents it writes whose rule is not in the Rules2 table yet. After each merge, `spResolveExceptionEvents2RuleIds` takes the rows whose rule has reached Rules2, newest day first, fills in the `RuleId` of that rule's ExceptionEvents of that day, and removes the row once the day is done: at most 10,000 ExceptionEvents and seven rows per call. A rule that never reaches Rules2 keeps its rows. Clearing the adapter database clears it too.
+
+| Column | MSSQL Type | PG Type | Nullable | Description |
+|--------|-----------|---------|----------|-------------|
+| `RuleGeotabId` | nvarchar(50) | varchar(50) | NO | The GeotabId of the Rule. |
+| `ActiveFromDay` | date | date | NO | The day (UTC) of `ActiveFrom` of the rule's ExceptionEvents written without a `RuleId`. |
+| `RecordLastChangedUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating the last time that the subject record was updated in this table. |
+
+**PK**: (`RuleGeotabId`, `ActiveFromDay`)
 
 [↑ Table Inventory](#table-inventory)
 
@@ -1208,7 +1233,7 @@ A system table used by the MyGeotab API Adapter.
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `DatabaseVersion` | nvarchar(50) | varchar(50) | NO | The version of the adapter database. |
 | `RecordCreationTimeUtc` | datetime2(7) | timestamp | NO | A timestamp, in Coordinated Universal Time (UTC), indicating when the subject record was inserted into this table. |
 
@@ -1241,7 +1266,7 @@ A system table used by the MyGeotab API Adapter.
 
 | Column | MSSQL Type | PG Type | Nullable | Description |
 |--------|-----------|---------|----------|-------------|
-| `id` | bigint IDENTITY | bigint GENERATED | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
+| `id` | bigint IDENTITY | bigint (sequence) | NO | The unique identifier for the record in this table. Entirely unrelated to the Geotab system. |
 | `ServiceId` | nvarchar(50) | varchar(50) | NO | An identifier for the subject service. |
 | `AdapterVersion` | nvarchar(50) | varchar(50) | YES | The version of the MyGeotab API Adapter that the subject service is a part of. |
 | `AdapterMachineName` | nvarchar(100) | varchar(100) | YES | The name of the machine/server that is hosting the MyGeotab API Adapter instance that the subject service is a part of. |
@@ -1253,14 +1278,53 @@ A system table used by the MyGeotab API Adapter.
 
 [↑ Table Inventory](#table-inventory)
 
+### keys_* (PostgreSQL only)
+
+PostgreSQL has no index across the partitions of a table, so finding a record by its `id` alone means reading every partition. Each partitioned table that the adapter writes through a merge therefore has a keys table, `keys_<TableName>`, holding the `id` and the partition key of every one of its rows. When a record arrives with a different partition key than the one stored (its `ActiveFrom` or `DateTime` changed), the merge finds the old version there with one primary-key lookup and deletes it by its full primary key. Added in database version 5.3.0.0 (PostgreSQL 13 or later); SQL Server needs no counterpart, because each of these tables has a unique index on `id` (`UI_<TableName>_Id`) that spans its partitions.
+
+| Keys table | Partitioned table | Partition key column |
+|------------|-------------------|----------------------|
+| `keys_ChargeEvents2` | ChargeEvents2 | `StartTime` |
+| `keys_DriverChanges2` | DriverChanges2 | `DateTime` |
+| `keys_DutyStatusLogs2` | DutyStatusLogs2 | `DateTime` |
+| `keys_DVIRDefectRemarks2` | DVIRDefectRemarks2 | `DVIRLogDateTime` |
+| `keys_DVIRDefects2` | DVIRDefects2 | `DVIRLogDateTime` |
+| `keys_DVIRLogs2` | DVIRLogs2 | `DateTime` |
+| `keys_ExceptionEvents2` | ExceptionEvents2 | `ActiveFrom` |
+| `keys_FuelAndEnergyUsed2` | FuelAndEnergyUsed2 | `DateTime` |
+| `keys_ShipmentLogs2` | ShipmentLogs2 | `DateTime` |
+
+| Column | PG Type | Nullable | Description |
+|--------|---------|----------|-------------|
+| `id` | uuid | NO | The `id` of a row in the partitioned table. |
+| *partition key* | timestamp | NO | The row's partition key, in a column of the same name as in the partitioned table (see above). |
+
+**PK**: `id`, with the partition key as an included column (`PK_keys_<TableName>`). Not partitioned.
+
+Four triggers on each partitioned table keep its keys table current, whoever writes to the table; the three that write the keys table run with its owner's rights, so a role allowed to write the partitioned table needs no right on the keys table:
+
+| Trigger | Fires | Does |
+|---------|-------|------|
+| `TR_<TableName>_Keys_AfterInsert` | AFTER INSERT, once per statement | Records each inserted row's key (`fnKeys_AfterInsert`). |
+| `TR_<TableName>_Keys_AfterDelete` | AFTER DELETE, once per statement | Removes each deleted row's key (`fnKeys_AfterDelete`). |
+| `TR_<TableName>_Keys_AfterTruncate` | AFTER TRUNCATE | Empties the keys table (`fnKeys_AfterTruncate`). |
+| `TR_<TableName>_Keys_BeforeKeyUpdate` | BEFORE UPDATE of the partition key, per row | Refuses an UPDATE that changes a row's partition key (`fnKeys_BeforeKeyUpdate`); the adapter never does one, it deletes and re-inserts. |
+
+What keeps a keys table right:
+
+- **A key left behind is harmless**: a partition detached or dropped leaves its rows' keys, which only take space. The partition retirement utility, and the manual procedure in the README's [Longer-Term Data Retention Strategy](README.md#longer-term-data-retention-strategy), delete them.
+- **A row without its key is not**: the merge would keep both the old and the new version of a record that moves. Rows get no key when written straight into a partition, written while the triggers are disabled or under `session_replication_role = replica`, or brought in by `ATTACH PARTITION`. The merge procedures refuse to run while any of the four triggers is missing or disabled (on the table or, for the row-level one, on any partition), or while `session_replication_role` is anything but `origin` (`fnKeys_AssertMaintained`). Before an `ATTACH PARTITION`, remove from the detached table any record the live table now holds; after it, re-sync the keys. The README gives the steps and their order.
+
+[↑ Table Inventory](#table-inventory)
+
 ---
 
 ## Views
 
 | View | Description |
 |------|-------------|
-| `vwStatsForLevel1DBMaintenance` | Lists the adapter's own tables that may need Level 1 maintenance — those in `dbo` on SQL Server, in `public` on PostgreSQL. On SQL Server, tables with more than 1,000 modifications since their statistics were last updated; on PostgreSQL, tables whose dead tuples or modifications since the last analyze exceed its thresholds. Used by `DatabaseMaintenanceService2`. |
-| `vwStatsForLevel2DBMaintenance` | Lists the adapter's own indexes that may need Level 2 maintenance — those in `dbo` on SQL Server, in `public` on PostgreSQL. On SQL Server, indexes of at least 1 KB with fragmentation over 10%, per partition, reading index statistics for `dbo` tables only; on PostgreSQL, every index with its bloat ratio. Used by `DatabaseMaintenanceService2` to identify indexes needing reorganization or rebuild. |
+| `vwStatsForLevel1DBMaintenance` | Lists the adapter's own tables that may need Level 1 maintenance — those in `dbo` on SQL Server, in `public` on PostgreSQL. On SQL Server, tables with more than 1,000 modifications since their statistics were last updated; on PostgreSQL, tables whose dead tuples or modifications since the last analyze exceed its thresholds. Tables whose names begin with `stg_` (the staging tables) are left out: each merge empties its staging table, so their statistics have no lasting value, and on SQL Server updating them while a merge ran could deadlock with it. Used by `DatabaseMaintenanceService2`. |
+| `vwStatsForLevel2DBMaintenance` | Lists the adapter's own indexes that may need Level 2 maintenance — those in `dbo` on SQL Server, in `public` on PostgreSQL. On SQL Server, indexes of at least 1 KB with fragmentation over 10%, per partition, reading index statistics for `dbo` tables only; on PostgreSQL, every valid B-tree index with its bloat ratio (free space / size): measured with `pgstattuple` where the view's estimate from the catalog can't rule the index out (and, for an index on a very large table whose distinct count the statistics can't vouch for, once its day of the week has come round since the last successful Level 2 run), otherwise that estimate, designed to be an upper bound. Its last column on PostgreSQL, `IndexBloatRatioMeasured`, says which ratios were measured; only measured ratios lead to a rebuild. On both engines, the indexes of tables whose names begin with `stg_` (the staging tables) are left out: each merge empties its staging table, so rebuilding one of its indexes is pointless. On SQL Server, XML and spatial indexes, and indexes other than columnstore indexes whose `ALLOW_PAGE_LOCKS` is `OFF`, are left out too, and so never maintained: Level 2 can't rebuild or reorganize one partition of an XML or spatial index, or reorganize an index without page locks. The adapter creates none of them; before version 5.3.0.0 one such index, added by hand, could make every Level 2 run fail. On PostgreSQL, every other index is left out too, and so never maintained: one of another type, such as BRIN, GIN, SP-GiST, hash or GiST, for which `pgstattuple` raises an error (for hash and GiST, on PostgreSQL minor releases before November 2025), and an invalid index (one a failed `CREATE INDEX CONCURRENTLY` or `REINDEX INDEX CONCURRENTLY` leaves behind), which it refuses. The adapter creates only B-tree indexes; before version 5.3.0.0 one such index, added by hand, made every read of the view, and so every Level 2 run, fail. Used by `DatabaseMaintenanceService2` to identify indexes needing reorganization or rebuild. |
 | `vwStatsForLocationInterpolationProgress` | Shows location interpolation progress for both FaultData and StatusData — total records, processed count, and completion percentage. |
 
 ---
@@ -1293,6 +1357,27 @@ Each staging table has a corresponding merge stored procedure that upserts stagi
 | `spMerge_stg_Zones2` | stg_Zones2 | Zones2 |
 | `spMerge_stg_ZoneTypes2` | stg_ZoneTypes2 | ZoneTypes2 |
 
+On PostgreSQL, the merges of the nine tables with a [keys table](#keys_-postgresql-only) find moved records through it, and refuse to run while its triggers are missing or disabled.
+
+### Keys Table Functions (PostgreSQL only)
+
+| Function | Description |
+|----------|-------------|
+| `fnKeys_AfterInsert`, `fnKeys_AfterDelete`, `fnKeys_AfterTruncate`, `fnKeys_BeforeKeyUpdate` | Trigger functions shared by the [keys tables](#keys_-postgresql-only)' triggers; each trigger passes its keys table and partition key column as arguments. |
+| `fnKeys_AssertMaintained(text)` | Raises an error unless the named table's four keys triggers are present and enabled (the row-level one on every partition too) and `session_replication_role` is `origin`. Called by the merges. |
+
+### Level 1 Maintenance Function (SQL Server only)
+
+| Function | Description |
+|----------|-------------|
+| `fnStatsForLevel1DBMaintenance()` | Returns the modification counter and last update time of each statistics object on a `dbo` table, one row per statistics object (both values NULL for one never built). Calls `sys.dm_db_stats_properties` once per statement, so it holds one call's memory at a time rather than memory that grows with the number of partitions times statistics objects. Tables whose names begin with `stg_` (the staging tables) are left out. Read by `vwStatsForLevel1DBMaintenance`. |
+
+### ExceptionEvents2 RuleId Stored Procedure
+
+| Stored Procedure | Description |
+|-----------------|-------------|
+| `spResolveExceptionEvents2RuleIds` | Fills in the `RuleId` of ExceptionEvents2 rows written before their rule reached Rules2, from `ExceptionEvents2PendingRules`; called by the adapter after each `spMerge_stg_ExceptionEvents2` |
+
 ### Data Enhancement Stored Procedures
 
 | Stored Procedure | Description |
@@ -1304,7 +1389,7 @@ Each staging table has a corresponding merge stored procedure that upserts stagi
 
 | Stored Procedure | Script File | Description |
 |-----------------|-------------|-------------|
-| `spManagePartitions` | `MSSQL_0.0.0.1_spManagePartitions.sql` / `PG_0.0.0.1_spManagePartitions.sql` | Creates and manages filegroups, files, and partitions on a monthly/weekly/daily basis |
+| `spManagePartitions` | `MSSQL_0.0.0.1_spManagePartitions.sql` / `PG_0.0.0.1_spManagePartitions.sql` | Creates and manages filegroups, files, and partitions on a monthly/weekly/daily basis. On SQL Server, one execution creates every partition needed. On PostgreSQL, `public."spManagePartitions"(timestamp without time zone, text, integer)` takes a third argument, `"MaxPartitionsToCreate"` (default 180, so a call with two arguments uses 180), and returns `boolean`: one call creates at most that many partitions, in whole periods, oldest first (always at least one period, even if it alone holds more; the DEFAULT partitions, one per table, created by the first call, are not counted), and returns true while more remain to be created and false once none do. Call it again, each call in its own transaction, until it returns false; the adapter does so at startup and in each periodic run |
 
 ---
 

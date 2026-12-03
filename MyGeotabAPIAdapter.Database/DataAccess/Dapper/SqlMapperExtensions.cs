@@ -477,33 +477,29 @@ namespace Dapper.Contrib.Extensions
         public static async Task<IEnumerable<T>> GetAllAsync<T>(this IDbConnection connection, IDbTransaction transaction = null, int? commandTimeout = null, int? resultsLimit = null, DateTime? changedSince = null, string sortColumnName = "") where T : class
         {
             var type = typeof(T);
-            var cacheType = typeof(List<T>);
             var changedSinceDateTime = DateTime.MinValue;
 
-            if (!GetQueries.TryGetValue(cacheType.TypeHandle, out string sql))
+            // Built on every call, as in GetByParamAsync, and never cached: the SQL carries this call's resultsLimit, changedSince and sort column, and its connection's dialect, so SQL cached per type would hand every later call the first call's values.
+            var tableName = GetTableName(type);
+            var key = GetSingleKey<T>(nameof(GetAllAsync));
+            if (sortColumnName != "")
             {
-                var tableName = GetTableName(type);
-                var key = GetSingleKey<T>(nameof(GetAllAsync));
-                if (sortColumnName != "")
-                {
-                    key = GetSortKey<T>(sortColumnName);
-                }
-                var changeTrackerProperties = ChangeTrackerPropertiesCache(type);
-                PropertyInfo changedSinceProperty = null;
-#nullable enable
-                string? changedSinceColumnName = null;
-#nullable disable
-                string connectionProviderType = connection.GetType().Namespace;
-
-                if (changedSince != null && changeTrackerProperties.Any())
-                {
-                    changedSinceProperty = changeTrackerProperties[0];
-                    changedSinceColumnName = changedSinceProperty.Name;
-                }
-
-                sql = SqlMapperSqlBuilder.GetSqlForGetAllAsync(tableName, key.Name, changedSinceColumnName, connectionProviderType, resultsLimit, changedSince);
-                GetQueries[cacheType.TypeHandle] = sql;
+                key = GetSortKey<T>(sortColumnName);
             }
+            var changeTrackerProperties = ChangeTrackerPropertiesCache(type);
+            PropertyInfo changedSinceProperty = null;
+#nullable enable
+            string? changedSinceColumnName = null;
+#nullable disable
+            string connectionProviderType = connection.GetType().Namespace;
+
+            if (changedSince != null && changeTrackerProperties.Any())
+            {
+                changedSinceProperty = changeTrackerProperties[0];
+                changedSinceColumnName = changedSinceProperty.Name;
+            }
+
+            var sql = SqlMapperSqlBuilder.GetSqlForGetAllAsync(tableName, key.Name, changedSinceColumnName, connectionProviderType, resultsLimit, changedSince);
 
             try
             {

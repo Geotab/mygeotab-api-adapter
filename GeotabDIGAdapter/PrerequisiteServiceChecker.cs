@@ -41,7 +41,7 @@ namespace GeotabDIGAdapter
             var orchestratorServiceInitialized = orchestratorServiceTracker.OrchestratorServiceInitialized;
 
             // Perform initial check to see whether all prerequisite services are running.
-            var prerequisiteServiceOperationCheckResult = await serviceTracker.CheckOperationOfPrerequisiteServicesAsync(prerequisiteServices, includeCheckForWhetherServicesHaveProcessedAnyData);
+            var prerequisiteServiceOperationCheckResult = await serviceTracker.CheckOperationOfPrerequisiteServicesAsync(prerequisiteServices, includeCheckForWhetherServicesHaveProcessedAnyData, cancellationToken);
             var allPrerequisiteServicesRunning = prerequisiteServiceOperationCheckResult.AllPrerequisiteServicesRunning;
             var allPrerequisiteServicesHaveProcessedData = false;
 
@@ -55,7 +55,7 @@ namespace GeotabDIGAdapter
             while (orchestratorServiceInitialized == false || allPrerequisiteServicesRunning == false || (includeCheckForWhetherServicesHaveProcessedAnyData && allPrerequisiteServicesHaveProcessedData == false))
             {
                 orchestratorServiceInitialized = orchestratorServiceTracker.OrchestratorServiceInitialized;
-                prerequisiteServiceOperationCheckResult = await serviceTracker.CheckOperationOfPrerequisiteServicesAsync(prerequisiteServices, includeCheckForWhetherServicesHaveProcessedAnyData);
+                prerequisiteServiceOperationCheckResult = await serviceTracker.CheckOperationOfPrerequisiteServicesAsync(prerequisiteServices, includeCheckForWhetherServicesHaveProcessedAnyData, cancellationToken);
                 allPrerequisiteServicesRunning = prerequisiteServiceOperationCheckResult.AllPrerequisiteServicesRunning;
 
                 if (prerequisiteServiceOperationCheckResult.ServicesWithNoDataProcessed.Count == 0)
@@ -121,7 +121,7 @@ namespace GeotabDIGAdapter
             
             while (prerequisiteServiceHasProcessedEntitiesSinceWaitStartTime == false)
             {
-                prerequisiteServiceHasProcessedEntitiesSinceWaitStartTime = await serviceTracker.ServiceHasProcessedDataSinceAsync(prerequisiteService, waitStartTime);
+                prerequisiteServiceHasProcessedEntitiesSinceWaitStartTime = await serviceTracker.ServiceHasProcessedDataSinceAsync(prerequisiteService, waitStartTime, cancellationToken);
                 if (prerequisiteServiceHasProcessedEntitiesSinceWaitStartTime == false)
                 {
                     logger.Debug($"[{dependentServiceClassName}] Waiting {waitDuration.TotalSeconds} seconds for prerequisite service '{prerequisiteService}' to process entities.");

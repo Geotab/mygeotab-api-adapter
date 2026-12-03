@@ -1,4 +1,5 @@
 ﻿using Dapper.Contrib.Extensions;
+using MyGeotabAPIAdapter;
 using MyGeotabAPIAdapter.Configuration;
 using MyGeotabAPIAdapter.Database;
 using MyGeotabAPIAdapter.Database.DataAccess;
@@ -10,7 +11,7 @@ using MyGeotabAPIAdapter.Models;
 using MyGeotabAPIAdapter.MyAdminAPI;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System.Reflection;
 
 namespace GeotabDIGAdapter.Services
@@ -24,9 +25,10 @@ namespace GeotabDIGAdapter.Services
         string DefaultErrorMessagePrefix { get => $"{CurrentClassName} process caught an exception"; }
 
         // Polly-related items:
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         readonly IDIGAdapterConfiguration adapterConfiguration;
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames;
         readonly IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment;
         readonly IBackgroundServiceAwaiter<DeviceDIGReadinessService> awaiter;
@@ -41,6 +43,10 @@ namespace GeotabDIGAdapter.Services
 
         readonly Logger logger = LogManager.GetCurrentClassLogger();
 
+        // Whether the iteration is skipping its work because the MyAdmin API's last login gave up, so that the skip is logged
+        // once each time that state begins rather than on every iteration.
+        bool isSkippingForLoginFailure;
+
         const int DeviceDIGReadinessServiceBatchSize = 5000;
         const int ExecutionThrottleEngagingRecordCount = 1;
         const int DefaultDeviceDIGReadinessServiceIntervalSeconds = 10;
@@ -50,6 +56,7 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         public DeviceDIGReadinessService(
             IDIGAdapterConfiguration adapterConfiguration,
+            IAdapterStopTokens adapterStopTokens,
             IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames,
             IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment,
             IBackgroundServiceAwaiter<DeviceDIGReadinessService> awaiter,
@@ -61,6 +68,7 @@ namespace GeotabDIGAdapter.Services
             IGenericEntityPersister<DbGdaProvisionedDevice> dbGdaProvisionedDeviceEntityPersister)
         {
             this.adapterConfiguration = adapterConfiguration;
+            this.adapterStopTokens = adapterStopTokens;
             this.digAdapterDatabaseObjectNames = digAdapterDatabaseObjectNames;
             this.adapterEnvironment = adapterEnvironment;
             this.awaiter = awaiter;
@@ -107,20 +115,24 @@ namespace GeotabDIGAdapter.Services
         /// <returns></returns>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // The adapter's shared stop signal ends this service's waits and retries as soon as the adapter begins to stop,
+            // whichever service the host stops first (see IAdapterStopTokens). Everything below uses the linked token.
+            using var stopTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, adapterStopTokens.Stopping);
+            var stopToken = stopTokenSource.Token;
             var delayTimeSpan = TimeSpan.FromSeconds(DefaultDeviceDIGReadinessServiceIntervalSeconds);
 
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stopToken.IsCancellationRequested)
             {
-                await PrepareForExecutionAsync(stoppingToken);
+                await PrepareForExecutionAsync(stopToken);
 
                 try
                 {
-                    var result = await ExecuteIterationBusinessLogicAsync(stoppingToken);
+                    var result = await ExecuteIterationBusinessLogicAsync(stopToken);
 
                     if (result.ShouldThrottle(ExecutionThrottleEngagingRecordCount))
                     {
                         await awaiter.WaitForConfiguredIntervalAsync(
-                            delayTimeSpan, DelayIntervalType.Wait, stoppingToken);
+                            delayTimeSpan, DelayIntervalType.Wait, stopToken);
                     }
                 }
                 catch (OperationCanceledException)
@@ -153,6 +165,22 @@ namespace GeotabDIGAdapter.Services
             MethodBase? methodBase = MethodBase.GetCurrentMethod();
             logger.Trace($"Started iteration of {methodBase?.ReflectedType?.Name}.{methodBase?.Name}");
 
+            // While the MyAdmin API's last login has given up, no MyAdmin API call is made: each would fail at once. The service
+            // tracking record is still updated, so that the services that check this one's heartbeat don't stop too, and the
+            // loop then waits its configured interval as it does when there is nothing to do. The Orchestrator logs in again at
+            // the pace of the login back-off, and clears the state when a login succeeds.
+            if (stateMachine.IsStateReasonActive(StateReason.MyAdminLoginFailed))
+            {
+                if (!isSkippingForLoginFailure)
+                {
+                    isSkippingForLoginFailure = true;
+                    logger.Warn($"{CurrentClassName} is skipping its work: the MyAdmin API login failed. See the Orchestrator's Error for what to fix. Provisioned devices are checked for DIG readiness again once a login succeeds.");
+                }
+                await UpdateServiceTrackingRecordAsync(stoppingToken);
+                return new BatchProcessingResult { TotalCount = 0, SuccessCount = 0, FailureCount = 0 };
+            }
+            isSkippingForLoginFailure = false;
+
             // Retrieve a batch of DbGdaProvisionedDevice entities that need to be checked for DIG readiness.
             var dbGdaProvisionedDevices = await GetBatchOfDevicesToBeCheckedAsync(stoppingToken);
 
@@ -162,7 +190,7 @@ namespace GeotabDIGAdapter.Services
 
                 // No records were returned, but the OServiceTracking record for this service still
                 // needs to be updated to show that the service is operating.
-                await UpdateServiceTrackingRecordAsync();
+                await UpdateServiceTrackingRecordAsync(stoppingToken);
 
                 return new BatchProcessingResult
                 {
@@ -180,14 +208,22 @@ namespace GeotabDIGAdapter.Services
                 .Where(s => !string.IsNullOrEmpty(s))
                 .ToList();
 
-            // Call MyAdmin API to get device database names.
-            var apiResult = await myAdminAPIHelper.GetDeviceDatabaseNamesAsync(serialNumbers, adapterConfiguration.TimeoutSecondsForDIGTasks);
+            // Call MyAdmin API to get device database names. A read-only call, run again after a restart at no cost, so a stop
+            // ends its request as well as its waits. The MyAdmin API helper retries it for as long as MyAdmin keeps failing,
+            // so it runs through the awaiter, which counts the service as paused for database maintenance while maintenance
+            // is in progress during the call. The batch was read on a connection of its own, so no unit of work is open
+            // across the call. A result that comes back once the service has counted as paused is held until maintenance
+            // ends, because processing it writes to every row of the batch, even when the result is a failure. A thrown
+            // failure is passed on at once: the main loop writes nothing for it before its next wait for maintenance.
+            var apiResult = await awaiter.WaitForMyAdminCallAsync(
+                () => myAdminAPIHelper.GetDeviceDatabaseNamesAsync(serialNumbers, adapterConfiguration.TimeoutSecondsForDIGTasks, stoppingToken, stoppingToken),
+                stoppingToken);
 
             // Process the results.
             var result = await ProcessDIGReadinessResultsAsync(dbGdaProvisionedDevices, apiResult, stoppingToken);
 
             // Update DbGdaOServiceTracking.
-            await UpdateServiceTrackingRecordAsync();
+            await UpdateServiceTrackingRecordAsync(stoppingToken);
 
             logger.Info($"Of the {result.TotalCount} records checked, {result.SuccessCount} are now DIG-ready and {result.FailureCount} are not yet ready (will be rechecked later).");
 
@@ -205,7 +241,7 @@ namespace GeotabDIGAdapter.Services
         /// <returns></returns>
         async Task<List<DbGdaProvisionedDevice>> GetBatchOfDevicesToBeCheckedAsync(CancellationToken cancellationToken)
         {
-            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 var repo = new BaseRepository<DbGdaProvisionedDevice>(adapterContext);
@@ -215,7 +251,7 @@ namespace GeotabDIGAdapter.Services
 
                 var results = await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
                 return results.ToList();
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         void HandleAdapterDatabaseConnectionException(AdapterDatabaseConnectionException ex)
@@ -251,7 +287,7 @@ namespace GeotabDIGAdapter.Services
                 return;
             }
 
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -267,13 +303,19 @@ namespace GeotabDIGAdapter.Services
                     var notReadyCount = devicesToUpdate.Count - readyCount;
                     logger.Debug($"Persisted DIG readiness results: {readyCount} devices marked as ready, {notReadyCount} devices updated for later recheck.");
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>
@@ -428,17 +470,24 @@ namespace GeotabDIGAdapter.Services
         /// <summary>
         /// Updates the <see cref="DbGdaOServiceTracking"/> record associated with the <see cref="DeviceDIGReadinessService"/> service to show that the service is running.
         /// </summary>
+        /// <param name="cancellationToken">Ends the write, its retries, and the read of the service tracking record that precedes it.</param>
         /// <returns></returns>
-        async Task UpdateServiceTrackingRecordAsync()
+        async Task UpdateServiceTrackingRecordAsync(CancellationToken cancellationToken)
         {
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 try
                 {
                     await serviceTracker.UpdateDbOServiceTrackingRecordAsync(
-                        adapterContext, DIGAdapterService.DeviceDIGReadinessService, DateTime.UtcNow);
+                        adapterContext, DIGAdapterService.DeviceDIGReadinessService, DateTime.UtcNow, cancellationToken: cancellationToken);
                     await adapterUOW.CommitAsync();
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -446,7 +495,7 @@ namespace GeotabDIGAdapter.Services
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
     }
 }

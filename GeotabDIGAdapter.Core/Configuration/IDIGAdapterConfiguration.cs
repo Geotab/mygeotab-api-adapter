@@ -284,7 +284,10 @@
         DIGAdapterOperatingMode OperatingMode { get; }
 
         /// <summary>
-        /// The maximum number of seconds that a DIG API call Task or batch thereof can take to be completed before it is deemed that there is a DIG connectivity issue.
+        /// The time limit, in seconds, of each attempt of a MyAdmin GetDeviceDatabaseNames lookup, in full, and of each MyAdmin
+        /// device provisioning request, which the MyAdmin client ends after 5 minutes at most. A lookup that times out is retried
+        /// with the same limit. It does not apply to DIG API requests, each of which is ended after
+        /// <see cref="DIGAPI.DIGAPIHelper.RequestTimeoutSeconds"/> (100) seconds if it is still running.
         /// </summary>
         int TimeoutSecondsForDIGTasks { get; }
 

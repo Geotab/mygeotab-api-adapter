@@ -70,7 +70,7 @@ namespace MyGeotabAPIAdapter
         DateTime LastFeedRetrievalTimeUtc { get; set; }
 
         /// <summary>
-        /// The <see cref="FeedResult{T}.ToVersion"/> returned by the latest GetFeed() call.
+        /// The fromVersion to supply to the next GetFeed() call made by version for the subject <see cref="Entity"/> type: the <see cref="FeedResult{T}.ToVersion"/> returned by the latest GetFeed() call, or the version set by <see cref="InitializeAsync"/> or <see cref="Rollback"/>.
         /// </summary>
         long? LastFeedVersion { get; set; }
 
@@ -98,22 +98,22 @@ namespace MyGeotabAPIAdapter
         Task InitializeAsync(CancellationTokenSource cancellationTokenSource, int feedPollingIntervalSeconds, int feedResultsLimit, long? lastFeedVersion);
 
         /// <summary>
-        /// Re-executes the previous GetFeed() call for the subject <see cref="Entity"/> type to retrieve the same batch of entities.
+        /// Rolls back the data feed for the subject <see cref="Entity"/> type so that the next GetFeed() call resumes from the last feed version committed to the adapter database or, if none has been committed yet, starts the feed over from where it was configured to start.
         /// This is typically used when a database rollback operation has occurred and the last batch of entities needs to be reprocessed.
         /// When this method is called, the following actions are taken:
         /// <list type="bullet">
         /// <item>
-        /// <description><see cref="LastFeedVersion"/> is updated to the value of <paramref name="lastProcessedFeedVersion"/>.</description>
+        /// <description><see cref="LastFeedVersion"/> is updated to the value of <paramref name="lastProcessedFeedVersion"/>, or to zero if it is null.</description>
         /// </item>
         /// <item>
         /// <description><see cref="LastFeedRetrievalTimeUtc"/> is updated to <see cref="DateTime.MinValue"/>.</description>
         /// </item>
         /// <item>
-        /// <description>If <paramref name="lastProcessedFeedVersion"/> is null and <see cref="FeedStartOption"/> differs from <see cref="ConfiguredFeedStartOption"/>, <see cref="FeedStartOption"/> is changed back to <see cref="ConfiguredFeedStartOption"/>.</description>
+        /// <description>If <paramref name="lastProcessedFeedVersion"/> is null, zero or negative, no feed version has been committed to the adapter database yet, so <see cref="FeedStartOption"/> is set back to <see cref="ConfiguredFeedStartOption"/>, as at initialization. The next GetFeed() call then starts where the feed was configured to start: by version for <see cref="FeedStartOption.FeedVersion"/>, at the configured time for <see cref="FeedStartOption.SpecificTime"/>, or, for <see cref="FeedStartOption.CurrentTime"/>, at the time of the first GetFeed() attempt made under that option. <see cref="DeviceStatusInfo"/>, which GetFeed() cannot search by date, always starts by version.</description>
         /// </item>
         /// </list>
         /// </summary>
-        /// <param name="lastProcessedFeedVersion">The last feed version that was successfully processed before the rollback. This value will be used to update <see cref="LastFeedVersion"/>.</param>
+        /// <param name="lastProcessedFeedVersion">The last feed version that was committed to the adapter database before the rollback, or null if none has been committed yet.</param>
 
         void Rollback(long? lastProcessedFeedVersion);
     }

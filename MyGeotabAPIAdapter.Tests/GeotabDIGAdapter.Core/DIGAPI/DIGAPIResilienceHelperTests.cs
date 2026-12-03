@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using MyGeotabAPIAdapter.DIGAPI;
 using MyGeotabAPIAdapter.Logging;
@@ -26,10 +27,9 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
         async Task<(int reauthCount, string result)> RunThrowOnceThenSucceedAsync(string firstThrowMessage)
         {
             int reauthCount = 0;
-            Func<Task> reauthenticateAsync = () => { reauthCount++; return Task.CompletedTask; };
+            Func<CancellationToken, Task> reauthenticateAsync = _ => { reauthCount++; return Task.CompletedTask; };
 
             var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICallsWithReauthentication<Exception>(
-                configuredTimeoutSeconds: 30,
                 exceptionHelper,
                 logger,
                 reauthenticateAsync);
@@ -84,8 +84,8 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
         public async Task NonReauthWrap_NumericTokenRejection_SurfacesImmediately(string message)
         {
             int calls = 0;
-            var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(30, exceptionHelper, logger);
-            var context = DIGAPIResilienceHelper.CreateContextWithMethodName("RefreshToken");
+            var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(exceptionHelper, logger);
+            var context = DIGAPIResilienceHelper.CreateContextWithMethodName("RefreshToken", TestContext.Current.CancellationToken);
 
             Func<Context, Task> action = _ =>
             {
@@ -106,8 +106,8 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
             // reverting the refresh throw-site back to the bare enum name.
             int calls = 0;
             bool thrown = false;
-            var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(30, exceptionHelper, logger);
-            var context = DIGAPIResilienceHelper.CreateContextWithMethodName("RefreshToken");
+            var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(exceptionHelper, logger);
+            var context = DIGAPIResilienceHelper.CreateContextWithMethodName("RefreshToken", TestContext.Current.CancellationToken);
 
             var result = await policyWrap.ExecuteAsync(_ =>
             {
@@ -142,8 +142,8 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
         {
             int calls = 0;
             bool thrown = false;
-            var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(30, exceptionHelper, logger);
-            var context = DIGAPIResilienceHelper.CreateContextWithMethodName("PostRecords");
+            var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(exceptionHelper, logger);
+            var context = DIGAPIResilienceHelper.CreateContextWithMethodName("PostRecords", TestContext.Current.CancellationToken);
 
             var result = await policyWrap.ExecuteAsync(_ =>
             {
@@ -176,8 +176,8 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
             var message = $"DIG API returned [500] (InternalServerError): {DIGAPIHelper.ExtractErrorDetail(errorBody, out _)}";
             int calls = 0;
             bool thrown = false;
-            var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(30, exceptionHelper, logger);
-            var context = DIGAPIResilienceHelper.CreateContextWithMethodName("PostRecords");
+            var policyWrap = DIGAPIResilienceHelper.CreateAsyncPolicyWrapForDIGAPICalls<Exception>(exceptionHelper, logger);
+            var context = DIGAPIResilienceHelper.CreateContextWithMethodName("PostRecords", TestContext.Current.CancellationToken);
 
             var result = await policyWrap.ExecuteAsync(_ =>
             {

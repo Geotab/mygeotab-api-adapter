@@ -26,7 +26,7 @@ namespace MyGeotabAPIAdapter.Database.Models
         /// <summary>
         /// The cursor value to use for the next API request. 0 means start from the beginning.
         /// </summary>
-        public int NextResultKey { get; set; }
+        public long NextResultKey { get; set; }
 
         /// <summary>
         /// The date and time when this cursor was last updated.

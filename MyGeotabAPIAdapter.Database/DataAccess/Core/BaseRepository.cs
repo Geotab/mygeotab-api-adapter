@@ -123,7 +123,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                         var transaction = connectionContext.GetTransaction();
                         result = await connection.DeleteAsync<T>(entity, transaction, commandTimeout: timeoutSeconds);
                     }
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(useStandaloneDbConnection == false));
             }
             catch (OperationCanceledException exception)
             {
@@ -197,7 +197,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                         await connection.ExecuteAsync(sql, parameters, transaction, timeoutSeconds);
                         result = true;
                     }
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(useStandaloneDbConnection == false));
             }
             catch (OperationCanceledException exception)
             {
@@ -257,7 +257,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                     {
                         records = await connection.QueryAsync<T>(storedProcedureName, parameters, transaction, commandTimeout: timeoutSeconds, commandType: CommandType.StoredProcedure);
                     }
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(true));
             }
             catch (OperationCanceledException exception)
             {
@@ -316,7 +316,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                         var transaction = connectionContext.GetTransaction();
                         records = await connection.GetAllAsync<T>(transaction, commandTimeout: timeoutSeconds, resultsLimit, changedSince, sortColumnName);
                     }
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(useStandaloneDbConnection == false));
             }
             catch (OperationCanceledException exception)
             {
@@ -360,7 +360,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                     var connection = connectionContext.GetConnection();
                     var transaction = connectionContext.GetTransaction();
                     records = await connection.GetByParamAsync<T>(dynamicParams as object, transaction, commandTimeout: timeoutSeconds, resultsLimit, changedSince, sortColumnName);
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(true));
             }
             catch (OperationCanceledException exception)
             {
@@ -395,7 +395,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                     var connection = connectionContext.GetConnection();
                     var transaction = connectionContext.GetTransaction();
                     record = await connection.GetAsync<T>(Id, transaction, commandTimeout: timeoutSeconds);
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(true));
             }
             catch (OperationCanceledException exception)
             {
@@ -433,7 +433,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                     var connection = connectionContext.GetConnection();
                     var transaction = connectionContext.GetTransaction();
                     record = await connection.GetAsync<T>(Id, transaction, commandTimeout: timeoutSeconds);
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(true));
             }
             catch (OperationCanceledException exception)
             {
@@ -499,7 +499,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                         var transaction = connectionContext.GetTransaction();
                         result = await connection.InsertAsync(entity, transaction, commandTimeout: timeoutSeconds);
                     }
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(useStandaloneDbConnection == false));
             }
             catch (OperationCanceledException exception)
             {
@@ -602,7 +602,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                         var transaction = connectionContext.GetTransaction();
                         records = await connection.QueryAsync<T>(sql, parameters, transaction, commandTimeout: timeoutSeconds);
                     }
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(useStandaloneDbConnection == false));
             }
             catch (OperationCanceledException exception)
             {
@@ -670,7 +670,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                         var transaction = connectionContext.GetTransaction();
                         result = await connection.UpdateAsync<T>(entity, transaction, commandTimeout: timeoutSeconds);
                     }
-                }, new Context());
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(useStandaloneDbConnection == false));
             }
             catch (OperationCanceledException exception)
             {

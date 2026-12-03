@@ -32,7 +32,8 @@ namespace MyGeotabAPIAdapter.Database.Models
         public string TrippedReason { get; set; }
 
         /// <summary>
-        /// The number of terminations the refused batch would have applied.
+        /// The number of terminations the batch that tripped the guard would have applied. Batches refused while it
+        /// stays tripped are not counted.
         /// </summary>
         public int? TrippedTerminationCount { get; set; }
 

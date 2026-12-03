@@ -110,6 +110,61 @@ FROM (
 GO
 ALTER AUTHORIZATION ON [dbo].[vwStatsForLocationInterpolationProgress] TO  SCHEMA OWNER 
 GO
+/****** Object:  UserDefinedFunction [dbo].[fnStatsForLevel1DBMaintenance] ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+
+-- ==========================================================================================
+-- Description:	Returns the modification counter and last update time of each statistics
+--				object on a table in the dbo schema, one row per statistics object, for
+--				vwStatsForLevel1DBMaintenance.
+--
+--				sys.dm_db_stats_properties is called once per statement, in a loop, rather
+--				than for every statistics object in a single query. Each call on a
+--				partitioned table's statistics holds execution memory in proportion to the
+--				table's partition count until its statement ends, so one query making every
+--				call holds that memory for all of them at once, which on a database with
+--				many partitions can exhaust SQL Server's memory. Here each call's memory is
+--				released when its own statement ends.
+--
+--				A statistics object that has never been built returns a row whose
+--				modification_counter and last_updated are NULL; one dropped while the
+--				function runs returns no row.
+--
+--				Tables whose names begin with stg_ (the staging tables) are left out. Each
+--				merge procedure empties its staging table with TRUNCATE TABLE, so
+--				statistics on one have no lasting value, and Level 1 maintenance updating
+--				them while a merge ran could deadlock with it (error 1205). SQL Server's
+--				automatic statistics updates still cover them.
+-- ==========================================================================================
+CREATE FUNCTION [dbo].[fnStatsForLevel1DBMaintenance]()
+RETURNS @mods TABLE (object_id int NOT NULL, stats_id int NOT NULL, modification_counter bigint NULL, last_updated datetime2(7) NULL)
+AS
+BEGIN
+    DECLARE @stats TABLE (n int IDENTITY(1, 1) PRIMARY KEY, object_id int NOT NULL, stats_id int NOT NULL);
+    INSERT INTO @stats (object_id, stats_id)
+    SELECT st.object_id, st.stats_id
+    FROM sys.stats st
+    INNER JOIN sys.tables tbl ON tbl.object_id = st.object_id
+    INNER JOIN sys.schemas sch ON sch.schema_id = tbl.schema_id
+    WHERE sch.name = 'dbo'
+    AND tbl.name NOT LIKE N'stg[_]%';
+    DECLARE @i int = 1, @last int = (SELECT MAX(n) FROM @stats), @object_id int, @stats_id int;
+    WHILE @i <= @last
+    BEGIN
+        SELECT @object_id = object_id, @stats_id = stats_id FROM @stats WHERE n = @i;
+        INSERT INTO @mods (object_id, stats_id, modification_counter, last_updated)
+        SELECT sp.object_id, sp.stats_id, sp.modification_counter, sp.last_updated
+        FROM sys.dm_db_stats_properties(@object_id, @stats_id) sp;
+        SET @i += 1;
+    END;
+    RETURN;
+END;
+GO
+ALTER AUTHORIZATION ON [dbo].[fnStatsForLevel1DBMaintenance] TO  SCHEMA OWNER
+GO
 /****** Object:  View [dbo].[vwStatsForLevel1DBMaintenance]    Script Date: 2025-05-15 2:00:46 PM ******/
 SET ANSI_NULLS ON
 GO
@@ -129,6 +184,20 @@ GO
 --
 --				Only tables in the dbo schema are returned. A database shared with the
 --				Geotab DIG Adapter also holds its gda schema, which it maintains itself.
+--
+--				The statistics' modification counters come from fnStatsForLevel1DBMaintenance,
+--				which calls sys.dm_db_stats_properties once per statement. Before version
+--				5.3.0.0 this view made every call in one statement, and each call on a
+--				partitioned table's statistics holds execution memory in proportion to the
+--				table's partition count until its statement ends, so on a database with
+--				many partitions reading the view could exhaust SQL Server's memory.
+--
+--				Tables whose names begin with stg_ (the staging tables) are left out. Each
+--				merge procedure empties its staging table with TRUNCATE TABLE, so
+--				statistics on one have no lasting value. Before version 5.3.0.0 they were
+--				returned, and Level 1 maintenance updating them while a merge ran could
+--				deadlock with it (error 1205). SQL Server's automatic statistics updates
+--				still cover them.
 -- ==========================================================================================
 CREATE VIEW [dbo].[vwStatsForLevel1DBMaintenance]
 AS
@@ -140,6 +209,7 @@ WITH UserTables AS (
     INNER JOIN sys.schemas sch
 		ON tbl.schema_id = sch.schema_id
     WHERE sch.name = 'dbo'
+    AND tbl.name NOT LIKE N'stg[_]%'
 ),
 TableRows AS (
     SELECT ut.object_id,
@@ -153,14 +223,11 @@ TableRows AS (
     GROUP BY ut.object_id
 ),
 TableModifications AS (
-    SELECT ut.object_id,
-        MAX(sp.modification_counter) AS ModsSinceLastStatsUpdate,
-        MAX(sp.last_updated) AS LastStatsUpdate
-    FROM UserTables ut
-    INNER JOIN sys.stats st
-		ON st.object_id = ut.object_id
-    CROSS APPLY sys.dm_db_stats_properties(st.object_id, st.stats_id) sp
-    GROUP BY ut.object_id
+    SELECT sm.object_id,
+        MAX(sm.modification_counter) AS ModsSinceLastStatsUpdate,
+        MAX(sm.last_updated) AS LastStatsUpdate
+    FROM dbo.fnStatsForLevel1DBMaintenance() sm
+    GROUP BY sm.object_id
 ),
 TableStats AS (
     SELECT ut.SchemaName,
@@ -215,6 +282,20 @@ GO
 --				statistics are read table by table so that nothing outside dbo is read at
 --				all. A database shared with the Geotab DIG Adapter also holds its gda
 --				schema, which it maintains itself.
+--
+--				Indexes of tables whose names begin with stg_ (the staging tables) are
+--				left out. Each merge procedure empties its staging table with TRUNCATE
+--				TABLE, so rebuilding or reorganizing one of its indexes is pointless. Before
+--				version 5.3.0.0 they were returned, and the group and rule processors,
+--				which didn't pause for Level 2 maintenance then, could be merging into
+--				one.
+--
+--				XML and spatial indexes, and indexes other than columnstore indexes
+--				that don't allow page locks (ALLOW_PAGE_LOCKS = OFF), are left out too.
+--				Level 2 can't rebuild or reorganize an XML or spatial index one
+--				partition at a time, or reorganize an index without page locks, and one
+--				such statement failed the whole run. Before version 5.3.0.0 they were
+--				returned.
 -- ==========================================================================================
 CREATE VIEW [dbo].[vwStatsForLevel2DBMaintenance]
 AS
@@ -230,6 +311,7 @@ WITH DboTables AS (
 		ON obj.schema_id = sch.schema_id
     WHERE sch.name = 'dbo'
         AND obj.type = 'U'
+        AND obj.name NOT LIKE N'stg[_]%'
 ),
 RawPartitionStats AS (
     SELECT dt.SchemaName,
@@ -248,6 +330,13 @@ RawPartitionStats AS (
     WHERE ps.index_id > 0 -- (exclude heap indexes)
       -- In-row data only, so that each row's fragmentation and size describe the same allocation unit.
       AND ps.alloc_unit_type_desc = N'IN_ROW_DATA'
+      -- Only the indexes that the statements Level 2 issues (REBUILD and REORGANIZE, of the whole index or of one
+      -- partition) can act on: clustered and nonclustered row-store indexes (types 1 and 2) that allow page locks, and
+      -- columnstore indexes (types 5 and 6, which report page locks off, but both statements work on them). An XML or
+      -- spatial index can't be rebuilt or reorganized one partition at a time (error 7731), and an index with
+      -- ALLOW_PAGE_LOCKS = OFF can't be reorganized (error 1943); one such failed statement failed the whole Level 2
+      -- run. Level 2 now leaves them alone. Before version 5.3.0.0 they were returned.
+      AND ((idx.type IN (1, 2) AND idx.allow_page_locks = 1) OR idx.type IN (5, 6))
 ),
 PartitionStats AS (
     SELECT SchemaName,
@@ -522,6 +611,7 @@ CREATE TABLE [dbo].[ExceptionEvents2](
 	[State] [int] NULL,
 	[Version] [bigint] NULL,
 	[RecordLastChangedUtc] [datetime2](7) NOT NULL,
+	[RuleGeotabId] [nvarchar](50) NULL,
  CONSTRAINT [PK_ExceptionEvents2] PRIMARY KEY CLUSTERED 
 (
 	[ActiveFrom] ASC,
@@ -530,6 +620,24 @@ CREATE TABLE [dbo].[ExceptionEvents2](
 ) ON [DateTimePartitionScheme_MyGeotabApiAdapter]([ActiveFrom])
 GO
 ALTER AUTHORIZATION ON [dbo].[ExceptionEvents2] TO  SCHEMA OWNER 
+GO
+/****** Object:  Table [dbo].[ExceptionEvents2PendingRules] ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE TABLE [dbo].[ExceptionEvents2PendingRules](
+	[RuleGeotabId] [nvarchar](50) NOT NULL,
+	[ActiveFromDay] [date] NOT NULL,
+	[RecordLastChangedUtc] [datetime2](7) NOT NULL,
+ CONSTRAINT [PK_ExceptionEvents2PendingRules] PRIMARY KEY CLUSTERED
+(
+	[RuleGeotabId] ASC,
+	[ActiveFromDay] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, IGNORE_DUP_KEY = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
+) ON [PRIMARY]
+GO
+ALTER AUTHORIZATION ON [dbo].[ExceptionEvents2PendingRules] TO  SCHEMA OWNER
 GO
 /****** Object:  Table [dbo].[FaultData2]    Script Date: 2025-05-15 2:00:46 PM ******/
 SET ANSI_NULLS ON
@@ -1188,6 +1296,15 @@ CREATE NONCLUSTERED INDEX [IX_Devices2_RecordLastChangedUtc] ON [dbo].[Devices2]
 	[RecordLastChangedUtc] ASC
 )WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
 GO
+SET ANSI_PADDING ON
+GO
+/****** Object:  Index [IX_DiagnosticIds2_GeotabId] ******/
+CREATE NONCLUSTERED INDEX [IX_DiagnosticIds2_GeotabId] ON [dbo].[DiagnosticIds2]
+(
+	[GeotabId] ASC
+)
+INCLUDE([GeotabGUIDString]) WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
+GO
 /****** Object:  Index [IX_Diagnostics2_RecordLastChangedUtc]    Script Date: 2025-05-15 2:00:46 PM ******/
 CREATE NONCLUSTERED INDEX [IX_Diagnostics2_RecordLastChangedUtc] ON [dbo].[Diagnostics2]
 (
@@ -1394,12 +1511,12 @@ CREATE NONCLUSTERED INDEX [IX_LogRecords2_DateTime] ON [dbo].[LogRecords2]
 	[DateTime] ASC
 )WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [DateTimePartitionScheme_MyGeotabApiAdapter]([DateTime])
 GO
-/****** Object:  Index [UI_LogRecords2_DeviceId_DateTime]    Script Date: 2025-05-15 2:00:46 PM ******/
-CREATE UNIQUE NONCLUSTERED INDEX [UI_LogRecords2_DeviceId_DateTime] ON [dbo].[LogRecords2]
+/****** Object:  Index [IX_LogRecords2_DeviceId_DateTime]    Script Date: 2025-05-15 2:00:46 PM ******/
+CREATE NONCLUSTERED INDEX [IX_LogRecords2_DeviceId_DateTime] ON [dbo].[LogRecords2]
 (
 	[DeviceId] ASC,
 	[DateTime] ASC
-)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, IGNORE_DUP_KEY = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [DateTimePartitionScheme_MyGeotabApiAdapter]([DateTime])
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [DateTimePartitionScheme_MyGeotabApiAdapter]([DateTime])
 GO
 /****** Object:  Index [UI_LogRecords2_Id]    Script Date: 2025-05-15 2:00:46 PM ******/
 CREATE UNIQUE NONCLUSTERED INDEX [UI_LogRecords2_Id] ON [dbo].[LogRecords2]
@@ -1715,8 +1832,8 @@ GO
 --		@BufferMinutes: When getting the DateTime range of a batch of unprocessed FaultData 
 --			records, this buffer is applied to either end of the DateTime range when 
 --			selecting LogRecords to use for interpolation such that lag LogRecords can be 
---			obtained for records that are “early” in the batch and lead LogRecords can be 
---			obtained for records that are “late” in the batch.
+--			obtained for records that are "early" in the batch and lead LogRecords can be 
+--			obtained for records that are "late" in the batch.
 -- ==========================================================================================
 CREATE PROCEDURE [dbo].[spFaultData2WithLagLeadLongLatBatch]
 	@MaxDaysPerBatch INT,
@@ -1812,55 +1929,34 @@ BEGIN
 
 
 		-- ======================================================================================
-		-- STEP 2: 
-		-- Get the max DateTime value from the PRIMARY partition in the FaultData2 table.
-		WITH PartitionMinMax AS (
-			SELECT 
-				P.object_id,
-				P.partition_number,
-				MIN(S.DateTime) AS MinDateTime,
-				MAX(S.DateTime) AS MaxDateTime
-			FROM 
-				sys.partitions P
-			JOIN 
-				[dbo].[FaultData2] S
-			ON 
-				P.object_id = OBJECT_ID('dbo.FaultData2') 
-				AND P.partition_number = $PARTITION.DateTimePartitionFunction_MyGeotabApiAdapter(S.DateTime)
-			WHERE 
-				P.index_id IN (0, 1)  -- 0 = heap, 1 = clustered index
-			GROUP BY 
-				P.object_id, P.partition_number
-		)
+		-- STEP 2:
+		-- Get the max DateTime value from the PRIMARY partition in the FaultData2 table: for each
+		-- partition of FaultData2 on the PRIMARY filegroup, its latest DateTime, found by a seek within
+		-- that partition, rather than by aggregating every FaultData2 record by partition.
 		SELECT @faultData2PrimaryPartitionMaxDateTime = ISNULL(
 			(
-				SELECT MAX(PartitionMinMax.MaxDateTime)
-				FROM (
-					SELECT DISTINCT
-						PartitionMinMax.MaxDateTime
-					FROM 
-						sys.partitions P
-					JOIN 
-						sys.objects T 
-						ON P.object_id = T.object_id
-					JOIN 
-						PartitionMinMax 
-						ON P.object_id = PartitionMinMax.object_id 
-						AND P.partition_number = PartitionMinMax.partition_number
-					JOIN 
-						sys.allocation_units AU 
-						ON P.partition_id = AU.container_id
-					JOIN 
-						sys.data_spaces DS 
-						ON AU.data_space_id = DS.data_space_id
-					JOIN 
-						sys.filegroups FG 
-						ON DS.data_space_id = FG.data_space_id
-					WHERE 
-						T.name = 'FaultData2'
-						AND FG.name = 'PRIMARY'
-						AND AU.type = 1  -- Only include IN_ROW_DATA to avoid duplication.
-				) AS PartitionMinMax
+				SELECT MAX(pm.MaxDateTime)
+				FROM
+					sys.partitions P
+				JOIN
+					sys.allocation_units AU
+					ON P.partition_id = AU.container_id
+				JOIN
+					sys.data_spaces DS
+					ON AU.data_space_id = DS.data_space_id
+				JOIN
+					sys.filegroups FG
+					ON DS.data_space_id = FG.data_space_id
+				CROSS APPLY (
+					SELECT MAX(S.DateTime) AS MaxDateTime
+					FROM [dbo].[FaultData2] S
+					WHERE $PARTITION.DateTimePartitionFunction_MyGeotabApiAdapter(S.DateTime) = P.partition_number
+				) pm
+				WHERE
+					P.object_id = OBJECT_ID('dbo.FaultData2')
+					AND P.index_id IN (0, 1)  -- 0 = heap, 1 = clustered index
+					AND AU.type = 1  -- Only include IN_ROW_DATA to avoid duplication.
+					AND FG.name = 'PRIMARY'
 			), '1900-01-01'); -- Default value if the query result is NULL
 
 		-- Log.
@@ -1873,44 +1969,52 @@ BEGIN
 
 	
 		-- ======================================================================================
-		-- STEP 3: 
-		-- Get min and max DateTime values by Device for unprocessed FaultDataLocations2 
-		-- records. Also get associated min and max DateTime values for LogRecords2 records where
-		-- the DateTimes of the LogRecords are greater than or equal to the min DateTimes of the 
-		-- unprocessed FaultDataLocations2 records. Do this ONLY for Devices that have both 
+		-- STEP 3:
+		-- Get min and max DateTime values by Device for unprocessed FaultDataLocations2
+		-- records. Also get each such Device's first and last LogRecords2 DateTime from the
+		-- earliest of those unprocessed DateTimes on. Do this ONLY for Devices that have both
 		-- FaultData and LogRecords. Exclude data from the PRIMARY partition.
+		-- The unprocessed records are aggregated once, into a temporary table, and each Device's
+		-- first and last LogRecords2 DateTime is found by two seeks on IX_LogRecords2_DeviceId_DateTime,
+		-- rather than by aggregating every LogRecords2 record from that earliest DateTime on.
 		DROP TABLE IF EXISTS #TMP_DeviceDataMinMaxDateTimes;
+		DROP TABLE IF EXISTS #TMP_UnprocessedFaultDataMinMax;
 
-		WITH FaultDataMinMax AS (
-			SELECT 
-				fdl.DeviceId,
-				MIN(fdl.DateTime) AS DeviceFaultData2MinDateTime,
-				MAX(fdl.DateTime) AS DeviceFaultData2MaxDateTime
-			FROM dbo.FaultDataLocations2 fdl
-			WHERE fdl.DateTime > @faultData2PrimaryPartitionMaxDateTime
-			  AND fdl.LongLatProcessed = 0
-			GROUP BY fdl.DeviceId
-		),
-		FilteredLogRecords AS (
-			SELECT 
-				lr.DeviceId,
-				MIN(lr.DateTime) AS DeviceLogRecords2MinDateTime,
-				MAX(lr.DateTime) AS DeviceLogRecords2MaxDateTime
-			FROM dbo.LogRecords2 lr
-			WHERE lr.DateTime >= (SELECT MIN(DeviceFaultData2MinDateTime) FROM FaultDataMinMax)
-			GROUP BY lr.DeviceId
-		)
-		SELECT 
+		SELECT
+			fdl.DeviceId,
+			MIN(fdl.DateTime) AS DeviceFaultData2MinDateTime,
+			MAX(fdl.DateTime) AS DeviceFaultData2MaxDateTime
+		INTO #TMP_UnprocessedFaultDataMinMax
+		FROM dbo.FaultDataLocations2 fdl
+		WHERE fdl.DateTime > @faultData2PrimaryPartitionMaxDateTime
+		  AND fdl.LongLatProcessed = 0
+		GROUP BY fdl.DeviceId;
+
+		DECLARE @unprocessedFaultData2LowerBound DATETIME2 = (SELECT MIN(DeviceFaultData2MinDateTime) FROM #TMP_UnprocessedFaultDataMinMax);
+
+		-- CROSS APPLY leaves out a Device with no LogRecords2 record from that DateTime on.
+		SELECT
 			fd.DeviceId,
 			fd.DeviceFaultData2MinDateTime,
 			fd.DeviceFaultData2MaxDateTime,
-			flr.DeviceLogRecords2MinDateTime,
-			flr.DeviceLogRecords2MaxDateTime
+			lrmin.DateTime AS DeviceLogRecords2MinDateTime,
+			lrmax.DateTime AS DeviceLogRecords2MaxDateTime
 		INTO #TMP_DeviceDataMinMaxDateTimes
-		FROM FaultDataMinMax fd
-		INNER JOIN FilteredLogRecords flr
-			ON fd.DeviceId = flr.DeviceId;
-
+		FROM #TMP_UnprocessedFaultDataMinMax fd
+		CROSS APPLY (
+			SELECT TOP (1) lr.DateTime
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = fd.DeviceId
+				AND lr.DateTime >= @unprocessedFaultData2LowerBound
+			ORDER BY lr.DateTime ASC
+		) lrmin
+		CROSS APPLY (
+			SELECT TOP (1) lr.DateTime
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = fd.DeviceId
+				AND lr.DateTime >= @unprocessedFaultData2LowerBound
+			ORDER BY lr.DateTime DESC
+		) lrmax;
 		-- Log.
 		SET @record_count = @@ROWCOUNT;
 		SET @end_time = GETDATE();
@@ -2092,104 +2196,68 @@ BEGIN
 
 
 		-- ======================================================================================
-		-- Combine steps using CTEs: 
-		WITH LogRecordsForUnprocessedFaultData2Batch AS (
-			-- STEP 8: 
-			-- Get all records from the LogRecords2 table that fall between 
-			-- @bufferedUnprocessedFaultData2BatchMinDateTime and 
-			-- @bufferedUnprocessedFaultData2BatchMaxDateTime to capture additional LogRecords needed 
-			-- for interpolation of the FaultData records near the beginning and end of the batch.		
-			SELECT *
-			FROM LogRecords2 lr
-			WHERE DateTime BETWEEN @bufferedUnprocessedFaultData2BatchMinDateTime 
-				AND @bufferedUnprocessedFaultData2BatchMaxDateTime		
-		),
-		LogRecordsWithLeads AS (
-			-- STEP 9: 
-			-- Get all records from LogRecordsForUnprocessedFaultData2Batch and add the
-			-- LeadDateTime, LeadLatitude and LeadLongitude to each record.
-			SELECT *,
-				LEAD(DateTime) OVER (PARTITION BY DeviceId ORDER BY DateTime) AS LeadDateTime,
-				LEAD(Latitude) OVER (PARTITION BY DeviceId ORDER BY DateTime) AS LeadLatitude,
-				LEAD(Longitude) OVER (PARTITION BY DeviceId ORDER BY DateTime) AS LeadLongitude
-			FROM LogRecordsForUnprocessedFaultData2Batch lrb
-		)
-		-- STEP 10:
-		-- Join the LogRecordsWithLeads to the records in the #TMP_UnprocessedFaultData2Batch where 
-		-- the DeviceIds match and the DateTime of the FaultData2 record falls within the 
-		-- DateTime-to-LeadDateTime range of the LogRecord2 record. Filter-out any duplicate values 
-		-- which may be present in cases where a LogRecord-FaultData record pair have the exact 
-		-- same DateTime values. In such cases, discard the "lead" LogRecord and keep the "lag" 
-		-- LogRecord as its location coordinates will be reflective of the actual location of the 
-		-- subject Device at the timestamp. Note that any records from the #TMP_UnprocessedFaultData2Batch
-		-- that don't have matching LogRecordsWithLeads value (and would not otherwise be excluded
-		-- by the duplicate check) will be included. This is to avoid the situation in which the
-		-- combination of data + @maxDaysPerBatchValue + @maxBatchSizeValue + @bufferMinutesValue might result
-		-- in no records being returned and therefore rendeing this procedure effectively unable 
-		-- to process any further data.  
+		-- STEPS 8-10:
+		-- For each record in #TMP_UnprocessedFaultData2Batch, seek its Device's LogRecords2 records on
+		-- IX_LogRecords2_DeviceId_DateTime: the one at the same DateTime (e), the latest one before
+		-- it (p), not before @bufferedUnprocessedFaultData2BatchMinDateTime, and the earliest one
+		-- after it (n), not after @bufferedUnprocessedFaultData2BatchMaxDateTime. Only the batch's
+		-- Devices are read. The lag and lead LogRecords are chosen from these (k):
+		--   1: e and n: lag e, lead n. Where a LogRecord-FaultData record pair have the exact same
+		--      DateTime values, the LogRecord at that DateTime is the lag, as its location coordinates
+		--      will be reflective of the actual location of the subject Device at the timestamp.
+		--   2: e, no n, and p: lag p, lead e.
+		--   3: e only: lag e, no lead.
+		--   4: no e, and p: lag p, lead n (no lead when there is no n).
+		--   Otherwise: no lag and no lead.
+		-- Records from #TMP_UnprocessedFaultData2Batch with no lag are still returned. This is to
+		-- avoid the situation in which the combination of data + @maxDaysPerBatchValue +
+		-- @maxBatchSizeValue + @bufferMinutesValue might result in no records being returned and
+		-- therefore rendering this procedure effectively unable to process any further data.
 		SELECT fdb.id,
 			fdb.GeotabId,
 			fdb.DateTime AS FaultDataDateTime,
 			fdb.DeviceId,
-			CASE
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.DateTime
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.DateTime
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.DateTime
-				ELSE NULL 
-			END AS LagDateTime,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.Latitude
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.Latitude
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.Latitude
-				ELSE NULL
-			END AS LagLatitude,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.Longitude
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.Longitude
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.Longitude
-				ELSE NULL
-			END AS LagLongitude,
-			CASE
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.Speed
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.Speed
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.Speed
-				ELSE NULL
-			END AS LagSpeed,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.LeadDateTime
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.LeadDateTime
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.LeadDateTime
-				ELSE NULL
-			END AS LeadDateTime,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.LeadLatitude
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.LeadLatitude
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.LeadLatitude
-				ELSE NULL
-			END AS LeadLatitude,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.LeadLongitude
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.LeadLongitude
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.LeadLongitude
-				ELSE NULL
-			END AS LeadLongitude,
+			CASE c.k WHEN 1 THEN e.DateTime WHEN 3 THEN e.DateTime WHEN 2 THEN p.DateTime WHEN 4 THEN p.DateTime END AS LagDateTime,
+			CASE c.k WHEN 1 THEN e.Latitude WHEN 3 THEN e.Latitude WHEN 2 THEN p.Latitude WHEN 4 THEN p.Latitude END AS LagLatitude,
+			CASE c.k WHEN 1 THEN e.Longitude WHEN 3 THEN e.Longitude WHEN 2 THEN p.Longitude WHEN 4 THEN p.Longitude END AS LagLongitude,
+			CASE c.k WHEN 1 THEN e.Speed WHEN 3 THEN e.Speed WHEN 2 THEN p.Speed WHEN 4 THEN p.Speed END AS LagSpeed,
+			CASE c.k WHEN 1 THEN n.DateTime WHEN 2 THEN e.DateTime WHEN 4 THEN n.DateTime END AS LeadDateTime,
+			CASE c.k WHEN 1 THEN n.Latitude WHEN 2 THEN e.Latitude WHEN 4 THEN n.Latitude END AS LeadLatitude,
+			CASE c.k WHEN 1 THEN n.Longitude WHEN 2 THEN e.Longitude WHEN 4 THEN n.Longitude END AS LeadLongitude,
 			fdb.LogRecords2MinDateTime,
-			fdb.LogRecords2MaxDateTime
+			fdb.LogRecords2MaxDateTime,
+			fdb.DeviceLogRecords2MinDateTime,
+			fdb.DeviceLogRecords2MaxDateTime
 		FROM #TMP_UnprocessedFaultData2Batch fdb
-		LEFT JOIN LogRecordsWithLeads lrwl1 
-			ON fdb.DeviceId = lrwl1.DeviceId
-				AND fdb.DateTime = lrwl1.DateTime
-				AND fdb.DateTime <= lrwl1.LeadDateTime
-		LEFT JOIN LogRecordsWithLeads lrwl2 
-			ON fdb.DeviceId = lrwl2.DeviceId
-				AND fdb.DateTime > lrwl2.DateTime
-				AND fdb.DateTime <= lrwl2.LeadDateTime
-		LEFT JOIN LogRecordsWithLeads lrwl3 
-			ON fdb.DeviceId = lrwl3.DeviceId
-				AND fdb.DateTime >= lrwl3.DateTime
-				AND lrwl3.LeadDateTime IS NULL
+		OUTER APPLY (
+			SELECT TOP (1) lr.DateTime, lr.Latitude, lr.Longitude, lr.Speed
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = fdb.DeviceId
+				AND lr.DateTime = fdb.DateTime
+		) e
+		OUTER APPLY (
+			SELECT TOP (1) lr.DateTime, lr.Latitude, lr.Longitude, lr.Speed
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = fdb.DeviceId
+				AND lr.DateTime < fdb.DateTime
+				AND lr.DateTime >= @bufferedUnprocessedFaultData2BatchMinDateTime
+			ORDER BY lr.DateTime DESC
+		) p
+		OUTER APPLY (
+			SELECT TOP (1) lr.DateTime, lr.Latitude, lr.Longitude, lr.Speed
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = fdb.DeviceId
+				AND lr.DateTime > fdb.DateTime
+				AND lr.DateTime <= @bufferedUnprocessedFaultData2BatchMaxDateTime
+			ORDER BY lr.DateTime ASC
+		) n
+		CROSS APPLY (SELECT CASE
+				WHEN e.DateTime IS NOT NULL AND n.DateTime IS NOT NULL THEN 1
+				WHEN e.DateTime IS NOT NULL AND p.DateTime IS NOT NULL THEN 2
+				WHEN e.DateTime IS NOT NULL THEN 3
+				WHEN p.DateTime IS NOT NULL THEN 4
+			END AS k) c
 		ORDER BY fdb.DateTime;
-		
 		-- Log.
 		SET @record_count = @@ROWCOUNT;
 		SET @end_time = GETDATE();
@@ -2205,6 +2273,7 @@ BEGIN
 		DROP TABLE IF EXISTS #TMP_DeviceDataMinMaxDateTimes;
 		DROP TABLE IF EXISTS #TMP_BatchFaultDataLocationIds;
 		DROP TABLE IF EXISTS #TMP_UnprocessedFaultData2Batch;
+		DROP TABLE IF EXISTS #TMP_UnprocessedFaultDataMinMax;
 
 		-- Log.
 		SET @end_time = GETDATE();
@@ -2224,6 +2293,7 @@ BEGIN
 		DROP TABLE IF EXISTS #TMP_DeviceDataMinMaxDateTimes;
 		DROP TABLE IF EXISTS #TMP_BatchFaultDataLocationIds;
 		DROP TABLE IF EXISTS #TMP_UnprocessedFaultData2Batch;
+		DROP TABLE IF EXISTS #TMP_UnprocessedFaultDataMinMax;
 
         -- Rethrow the error.
         THROW;
@@ -2298,28 +2368,49 @@ BEGIN
 		USING #TMP_DeduplicatedStagingData AS s
 		-- id is unique key and logical key for matching.
 		ON d.id = s.id
-		WHEN MATCHED AND (
-			d.GeotabId <> s.GeotabId OR
-			d.ChargeIsEstimated <> s.ChargeIsEstimated OR
-			d.ChargeType <> s.ChargeType OR 
-			d.DeviceId <> s.DeviceId OR
-			d.DurationTicks <> s.DurationTicks OR
-			ISNULL(d.EndStateOfCharge, -1.0) <> ISNULL(s.EndStateOfCharge, -1.0) OR
-			ISNULL(d.EnergyConsumedKwh, -1.0) <> ISNULL(s.EnergyConsumedKwh, -1.0) OR
-			ISNULL(d.EnergyUsedSinceLastChargeKwh, -1.0) <> ISNULL(s.EnergyUsedSinceLastChargeKwh, -1.0) OR
-			ISNULL(d.Latitude, -999.0) <> ISNULL(s.Latitude, -999.0) OR -- Using -999 as placeholder for Lat/Lon
-			ISNULL(d.Longitude, -999.0) <> ISNULL(s.Longitude, -999.0) OR
-			ISNULL(d.MaxACVoltage, -1.0) <> ISNULL(s.MaxACVoltage, -1.0) OR
-			ISNULL(d.MeasuredBatteryEnergyInKwh, -1.0) <> ISNULL(s.MeasuredBatteryEnergyInKwh, -1.0) OR
-			ISNULL(d.MeasuredBatteryEnergyOutKwh, -1.0) <> ISNULL(s.MeasuredBatteryEnergyOutKwh, -1.0) OR
-			ISNULL(d.MeasuredOnBoardChargerEnergyInKwh, -1.0) <> ISNULL(s.MeasuredOnBoardChargerEnergyInKwh, -1.0) OR
-			ISNULL(d.MeasuredOnBoardChargerEnergyOutKwh, -1.0) <> ISNULL(s.MeasuredOnBoardChargerEnergyOutKwh, -1.0) OR
-			ISNULL(d.PeakPowerKw, -1.0) <> ISNULL(s.PeakPowerKw, -1.0) OR
-			ISNULL(d.StartStateOfCharge, -1.0) <> ISNULL(s.StartStateOfCharge, -1.0) OR
+		WHEN MATCHED AND EXISTS (
+			-- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
 			-- StartTime not evaluated because movers were deleted.
-			ISNULL(d.TripStop, '1900-01-01') <> ISNULL(s.TripStop, '1900-01-01') OR
-			ISNULL(d.[Version], -1) <> ISNULL(s.[Version], -1)
 			-- RecordLastChangedUtc not evaluated as it should never match.
+			SELECT d.GeotabId,
+			       d.ChargeIsEstimated,
+			       d.ChargeType,
+			       d.DeviceId,
+			       d.DurationTicks,
+			       d.EndStateOfCharge,
+			       d.EnergyConsumedKwh,
+			       d.EnergyUsedSinceLastChargeKwh,
+			       d.Latitude,
+			       d.Longitude,
+			       d.MaxACVoltage,
+			       d.MeasuredBatteryEnergyInKwh,
+			       d.MeasuredBatteryEnergyOutKwh,
+			       d.MeasuredOnBoardChargerEnergyInKwh,
+			       d.MeasuredOnBoardChargerEnergyOutKwh,
+			       d.PeakPowerKw,
+			       d.StartStateOfCharge,
+			       d.TripStop,
+			       d.[Version]
+			EXCEPT
+			SELECT s.GeotabId,
+			       s.ChargeIsEstimated,
+			       s.ChargeType,
+			       s.DeviceId,
+			       s.DurationTicks,
+			       s.EndStateOfCharge,
+			       s.EnergyConsumedKwh,
+			       s.EnergyUsedSinceLastChargeKwh,
+			       s.Latitude,
+			       s.Longitude,
+			       s.MaxACVoltage,
+			       s.MeasuredBatteryEnergyInKwh,
+			       s.MeasuredBatteryEnergyOutKwh,
+			       s.MeasuredOnBoardChargerEnergyInKwh,
+			       s.MeasuredOnBoardChargerEnergyOutKwh,
+			       s.PeakPowerKw,
+			       s.StartStateOfCharge,
+			       s.TripStop,
+			       s.[Version]
 		)
 		THEN UPDATE SET
 			d.GeotabId = s.GeotabId,
@@ -2607,20 +2698,34 @@ BEGIN
     MERGE INTO dbo.Diagnostics2 AS d
     USING DeduplicatedStaging AS s
     ON d.GeotabGUIDString = s.GeotabGUIDString
-    WHEN MATCHED AND (
-		d.GeotabId <> s.GeotabId
-        OR d.HasShimId <> s.HasShimId
-        OR ISNULL(d.FormerShimGeotabGUIDString, '') <> ISNULL(s.FormerShimGeotabGUIDString, '')
-        OR ISNULL(d.ControllerId, '') <> ISNULL(s.ControllerId, '')
-        OR ISNULL(d.DiagnosticCode, -1) <> ISNULL(s.DiagnosticCode, -1)
-        OR d.DiagnosticName <> s.DiagnosticName
-        OR d.DiagnosticSourceId <> s.DiagnosticSourceId
-        OR d.DiagnosticSourceName <> s.DiagnosticSourceName
-        OR d.DiagnosticUnitOfMeasureId <> s.DiagnosticUnitOfMeasureId
-        OR d.DiagnosticUnitOfMeasureName <> s.DiagnosticUnitOfMeasureName
-        OR ISNULL(d.OBD2DTC, '') <> ISNULL(s.OBD2DTC, '')
-        OR d.EntityStatus <> s.EntityStatus
-		-- OR d.RecordLastChangedUtc = s.RecordLastChangedUtc
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
+        -- OR d.RecordLastChangedUtc = s.RecordLastChangedUtc
+        SELECT d.GeotabId,
+               d.HasShimId,
+               d.FormerShimGeotabGUIDString,
+               d.ControllerId,
+               d.DiagnosticCode,
+               d.DiagnosticName,
+               d.DiagnosticSourceId,
+               d.DiagnosticSourceName,
+               d.DiagnosticUnitOfMeasureId,
+               d.DiagnosticUnitOfMeasureName,
+               d.OBD2DTC,
+               d.EntityStatus
+        EXCEPT
+        SELECT s.GeotabId,
+               s.HasShimId,
+               s.FormerShimGeotabGUIDString,
+               s.ControllerId,
+               s.DiagnosticCode,
+               s.DiagnosticName,
+               s.DiagnosticSourceId,
+               s.DiagnosticSourceName,
+               s.DiagnosticUnitOfMeasureId,
+               s.DiagnosticUnitOfMeasureName,
+               s.OBD2DTC,
+               s.EntityStatus
     )
     THEN UPDATE SET
 		d.GeotabId = s.GeotabId,
@@ -2699,10 +2804,14 @@ BEGIN
             AND di.GeotabId = d.GeotabId
     );
 
-    -- If @SetEntityStatusDeletedForMissingDiagnostics is 1 (true), set EntityStatus to 0 (Deleted)
-    -- for any records in Diagnostics2 where there is no corresponding record with the same GeotabGUIDString
-    -- in stg_Diagnostics2.
-    IF @SetEntityStatusDeletedForMissingDiagnostics = 1
+    -- If @SetEntityStatusDeletedForMissingDiagnostics is 1 (true), set the EntityStatus to 0 (Deleted) for any
+    -- records in the Diagnostics2 table for which there is no corresponding record with the same
+    -- GeotabGUIDString in the stg_Diagnostics2 table:
+    -- - only if stg_Diagnostics2 holds rows: a merge repeated after one that already ran (a commit retried
+    --   because its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected.
+    IF @SetEntityStatusDeletedForMissingDiagnostics = 1 AND EXISTS (SELECT 1 FROM dbo.stg_Diagnostics2)
     BEGIN
         UPDATE d
         SET EntityStatus = 0,
@@ -2711,7 +2820,8 @@ BEGIN
         WHERE NOT EXISTS (
             SELECT 1 FROM dbo.stg_Diagnostics2 s
             WHERE s.GeotabGUIDString = d.GeotabGUIDString
-        );
+        )
+        AND d.EntityStatus <> 0;
     END;
     
     -- Clear staging table.
@@ -2781,7 +2891,7 @@ BEGIN
 
         -- Delete the old versions of these records from the target table.
         DELETE d
-        FROM dbo.ChargeEvents2 AS d
+        FROM dbo.DriverChanges2 AS d
         INNER JOIN #TMP_MovedRecordIds m ON d.id = m.id;
 
 		-- Perform upsert.
@@ -2789,14 +2899,21 @@ BEGIN
 		USING #TMP_DeduplicatedStagingData AS s
 		-- id is unique key and logical key for matching. 
 		ON d.id = s.id
-		WHEN MATCHED AND (
-			ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
+		WHEN MATCHED AND EXISTS (
+			-- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
 			-- DateTime not evaluated because movers were deleted.
-			ISNULL(d.DeviceId, -1) <> ISNULL(s.DeviceId, -1) OR
-			ISNULL(d.DriverId, -1) <> ISNULL(s.DriverId, -1) OR
-			ISNULL(d.[Type], '') <> ISNULL(s.[Type], '') OR
-			ISNULL(d.[Version], -1) <> ISNULL(s.[Version], -1) 
-			-- RecordLastChangedUtc not evaluated as it should never match. 
+			-- RecordLastChangedUtc not evaluated as it should never match.
+			SELECT d.GeotabId,
+			       d.DeviceId,
+			       d.DriverId,
+			       d.[Type],
+			       d.[Version]
+			EXCEPT
+			SELECT s.GeotabId,
+			       s.DeviceId,
+			       s.DriverId,
+			       s.[Type],
+			       s.[Version]
 		)
 		THEN UPDATE SET
 			d.GeotabId = s.GeotabId,
@@ -2871,8 +2988,12 @@ GO
 --
 -- Notes:
 --  - Uses a multi-step process (DELETE movers + MERGE) within a transaction.
+--  - Keeps each event's rule GeotabId in RuleGeotabId. The rule of an event that is
+--    not in Rules2 yet is recorded, with the day of the event's ActiveFrom, in
+--    ExceptionEvents2PendingRules; spResolveExceptionEvents2RuleIds fills in those
+--    events' RuleId once the rule reaches Rules2.
 -- ==========================================================================================
-CREATE   PROCEDURE [dbo].[spMerge_stg_ExceptionEvents2]
+CREATE OR ALTER PROCEDURE [dbo].[spMerge_stg_ExceptionEvents2]
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -2928,19 +3049,33 @@ BEGIN
 		USING #TMP_DeduplicatedStagingData AS s
 		-- id is unique key and logical key for matching.
 		ON d.id = s.id
-		WHEN MATCHED AND (
-			ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
+		WHEN MATCHED AND EXISTS (
+			-- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
 			-- ActiveFrom not evaluated because movers were deleted.
-			ISNULL(d.ActiveTo, '1900-01-01') <> ISNULL(s.ActiveTo, '1900-01-01') OR
-			ISNULL(d.DeviceId, -1) <> ISNULL(s.DeviceId, -1) OR
-			ISNULL(d.Distance, -1.0) <> ISNULL(s.Distance, -1.0) OR
-			ISNULL(d.DriverId, -1) <> ISNULL(s.DriverId, -1) OR
-			ISNULL(d.DurationTicks, -1) <> ISNULL(s.DurationTicks, -1) OR
-			ISNULL(d.LastModifiedDateTime, '1900-01-01') <> ISNULL(s.LastModifiedDateTime, '1900-01-01') OR
-			ISNULL(d.RuleId, -1) <> ISNULL(s.LookedUpRuleId, -1) OR
-			ISNULL(d.[State], -1) <> ISNULL(s.[State], -1) OR
-			ISNULL(d.[Version], -1) <> ISNULL(s.[Version], -1)
-			-- RecordLastChangedUtc not evaluated as it should never match. 
+			-- RecordLastChangedUtc not evaluated as it should never match.
+			SELECT d.GeotabId,
+			       d.ActiveTo,
+			       d.DeviceId,
+			       d.Distance,
+			       d.DriverId,
+			       d.DurationTicks,
+			       d.LastModifiedDateTime,
+			       d.RuleId,
+			       d.RuleGeotabId,
+			       d.[State],
+			       d.[Version]
+			EXCEPT
+			SELECT s.GeotabId,
+			       s.ActiveTo,
+			       s.DeviceId,
+			       s.Distance,
+			       s.DriverId,
+			       s.DurationTicks,
+			       s.LastModifiedDateTime,
+			       s.LookedUpRuleId,
+			       s.RuleGeotabId,
+			       s.[State],
+			       s.[Version]
 		)
 		THEN UPDATE SET
 			d.GeotabId = s.GeotabId,
@@ -2952,6 +3087,7 @@ BEGIN
 			d.DurationTicks = s.DurationTicks,
 			d.LastModifiedDateTime = s.LastModifiedDateTime,
 			d.RuleId = s.LookedUpRuleId,
+			d.RuleGeotabId = s.RuleGeotabId,
 			d.[State] = s.[State],
 			d.[Version] = s.[Version],
 			d.RecordLastChangedUtc = s.RecordLastChangedUtc
@@ -2968,6 +3104,7 @@ BEGIN
 				DurationTicks,
 				LastModifiedDateTime,
 				RuleId,
+				RuleGeotabId,
 				[State],
 				[Version],
 				RecordLastChangedUtc
@@ -2983,10 +3120,31 @@ BEGIN
 				s.DurationTicks,
 				s.LastModifiedDateTime,
 				s.LookedUpRuleId,
+				s.RuleGeotabId,
 				s.[State],
 				s.[Version],
 				s.RecordLastChangedUtc
 			);
+
+		-- Record each rule and day of ActiveFrom of the staged events whose rule is not in
+		-- Rules2 yet, so that spResolveExceptionEvents2RuleIds can fill in those events'
+		-- RuleId once RuleProcessor2 writes the rule.
+		MERGE dbo.ExceptionEvents2PendingRules AS p
+		USING (
+			SELECT
+				RuleGeotabId,
+				CAST(ActiveFrom AS date) AS ActiveFromDay,
+				MAX(RecordLastChangedUtc) AS RecordLastChangedUtc
+			FROM #TMP_DeduplicatedStagingData
+			WHERE LookedUpRuleId IS NULL
+			GROUP BY RuleGeotabId, CAST(ActiveFrom AS date)
+		) AS s
+		ON p.RuleGeotabId = s.RuleGeotabId AND p.ActiveFromDay = s.ActiveFromDay
+		WHEN MATCHED THEN UPDATE SET
+			p.RecordLastChangedUtc = s.RecordLastChangedUtc
+		WHEN NOT MATCHED BY TARGET THEN
+			INSERT (RuleGeotabId, ActiveFromDay, RecordLastChangedUtc)
+			VALUES (s.RuleGeotabId, s.ActiveFromDay, s.RecordLastChangedUtc);
 
 		-- Clear staging table.
 		TRUNCATE TABLE dbo.stg_ExceptionEvents2;
@@ -3057,15 +3215,23 @@ BEGIN
     USING DeduplicatedStaging AS s
 	-- id is unique key, but GeotabId is the logical key for matching.
     ON d.GeotabId = s.GeotabId 
-    WHEN MATCHED AND (
-		-- id not evaluated bacause it is database-generated on insert.
-        ISNULL(d.Children, '') <> ISNULL(s.Children, '')
-		OR ISNULL(d.Color, '') <> ISNULL(s.Color, '')
-		OR ISNULL(d.Comments, '') <> ISNULL(s.Comments, '')
-		OR ISNULL(d.Name, '') <> ISNULL(s.Name, '')
-		OR ISNULL(d.Reference, '') <> ISNULL(s.Reference, '')
-        OR d.EntityStatus <> s.EntityStatus
-        -- RecordLastChangedUtc not evaluated as it should never match. 
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
+        -- id not evaluated bacause it is database-generated on insert.
+        -- RecordLastChangedUtc not evaluated as it should never match.
+        SELECT d.Children,
+               d.Color,
+               d.Comments,
+               d.Name,
+               d.Reference,
+               d.EntityStatus
+        EXCEPT
+        SELECT s.Children,
+               s.Color,
+               s.Comments,
+               s.Name,
+               s.Reference,
+               s.EntityStatus
     )
     THEN UPDATE SET
         d.Children = s.Children,
@@ -3099,10 +3265,14 @@ BEGIN
             s.RecordLastChangedUtc
         );
     
-    -- If @SetEntityStatusDeletedForMissingGroups is 1 (true), set EntityStatus to 0 (Deleted)
-    -- for any records in Groups2 where there is no corresponding record with the same GeotabId
-	-- in stg_Groups2.
-    IF @SetEntityStatusDeletedForMissingGroups = 1
+    -- If @SetEntityStatusDeletedForMissingGroups is 1 (true), set the EntityStatus to 0 (Deleted) for any
+    -- records in the Groups2 table for which there is no corresponding record with the same GeotabId in the
+    -- stg_Groups2 table:
+    -- - only if stg_Groups2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected.
+    IF @SetEntityStatusDeletedForMissingGroups = 1 AND EXISTS (SELECT 1 FROM dbo.stg_Groups2)
     BEGIN
         UPDATE d
         SET EntityStatus = 0,
@@ -3111,7 +3281,8 @@ BEGIN
         WHERE NOT EXISTS (
             SELECT 1 FROM dbo.stg_Groups2 s
             WHERE s.GeotabId = d.GeotabId
-        );
+        )
+        AND d.EntityStatus <> 0;
     END;
     
     -- Clear staging table.
@@ -3159,18 +3330,29 @@ BEGIN
     USING DeduplicatedStaging AS s
 	-- id is unique key, but GeotabId is the logical key for matching.
     ON d.GeotabId = s.GeotabId
-    WHEN MATCHED AND (
-		-- id not evaluated bacause it is database-generated on insert.
-        ISNULL(d.ActiveFrom, '2000-01-01') <> ISNULL(s.ActiveFrom, '2000-01-01')
-		OR ISNULL(d.ActiveTo, '2000-01-01') <> ISNULL(s.ActiveTo, '2000-01-01')
-		OR ISNULL(d.BaseType, '') <> ISNULL(s.BaseType, '')
-		OR ISNULL(d.Comment, '') <> ISNULL(s.Comment, '')
-		OR ISNULL(d.[Condition], '') <> ISNULL(s.[Condition], '')
-        OR ISNULL(d.Groups, '') <> ISNULL(s.Groups, '')
-		OR ISNULL(d.Name, '') <> ISNULL(s.Name, '')
-		OR ISNULL(d.Version, -1) <> ISNULL(s.Version, -1)
-        OR d.EntityStatus <> s.EntityStatus
-        -- RecordLastChangedUtc not evaluated as it should never match. 
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
+        -- id not evaluated bacause it is database-generated on insert.
+        -- RecordLastChangedUtc not evaluated as it should never match.
+        SELECT d.ActiveFrom,
+               d.ActiveTo,
+               d.BaseType,
+               d.Comment,
+               d.[Condition],
+               d.Groups,
+               d.Name,
+               d.Version,
+               d.EntityStatus
+        EXCEPT
+        SELECT s.ActiveFrom,
+               s.ActiveTo,
+               s.BaseType,
+               s.Comment,
+               s.[Condition],
+               s.Groups,
+               s.Name,
+               s.Version,
+               s.EntityStatus
     )
     THEN UPDATE SET
         d.ActiveFrom = s.ActiveFrom,
@@ -3213,10 +3395,15 @@ BEGIN
 			s.RecordLastChangedUtc
 		);
 
-    -- If @SetEntityStatusDeletedForMissingRules is 1 (true) set the EntityStatus to 
-	-- 0 (Deleted) for any records in the Rules2 table for which there is no corresponding
-	-- record with the same GeotabId in the stg_Rules2 table.
-    IF @SetEntityStatusDeletedForMissingRules = 1
+    -- If @SetEntityStatusDeletedForMissingRules is 1 (true), set the EntityStatus to 0 (Deleted) for any
+    -- records in the Rules2 table for which there is no corresponding record with the same GeotabId in the
+    -- stg_Rules2 table:
+    -- - only if stg_Rules2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected;
+    -- - never the sentinel record (id -1), which no feed returns.
+    IF @SetEntityStatusDeletedForMissingRules = 1 AND EXISTS (SELECT 1 FROM dbo.stg_Rules2)
     BEGIN
 		UPDATE d
 		SET EntityStatus = 0,
@@ -3225,7 +3412,9 @@ BEGIN
 		WHERE NOT EXISTS (
 			SELECT 1 FROM dbo.stg_Rules2 s
 			WHERE s.GeotabId = d.GeotabId
-		);
+		)
+		AND d.EntityStatus <> 0
+		AND d.id <> -1;
     END;
 
     -- Clear staging table.
@@ -3578,23 +3767,40 @@ BEGIN
     USING DeduplicatedStaging AS s
 	-- id is unique key and logical key for matching. 
     ON d.id = s.id
-    WHEN MATCHED AND (
-		d.GeotabId <> s.GeotabId
-		OR ISNULL(d.ActiveFrom, '2000-01-01') <> ISNULL(s.ActiveFrom, '2000-01-01')
-		OR ISNULL(d.ActiveTo, '2000-01-01') <> ISNULL(s.ActiveTo, '2000-01-01')
-		OR ISNULL(d.CentroidLatitude, -1.0) <> ISNULL(s.CentroidLatitude, -1.0)
-		OR ISNULL(d.CentroidLongitude, -1.0) <> ISNULL(s.CentroidLongitude, -1.0)
-		OR ISNULL(d.Comment, '') <> ISNULL(s.Comment, '')
-		OR ISNULL(d.Displayed, 0) <> ISNULL(s.Displayed, 0)
-		OR ISNULL(d.ExternalReference, '') <> ISNULL(s.ExternalReference, '')
-		OR ISNULL(d.Groups, '') <> ISNULL(s.Groups, '')
-		OR ISNULL(d.MustIdentifyStops, 0) <> ISNULL(s.MustIdentifyStops, 0)
-		OR d.Name <> s.Name
-		OR ISNULL(d.Points, '') <> ISNULL(s.Points, '')
-		OR d.ZoneTypeIds <> s.ZoneTypeIds
-		OR ISNULL(d.Version, -1) <> ISNULL(s.Version, -1)
-		OR d.EntityStatus <> s.EntityStatus
-		-- RecordLastChangedUtc not evaluated as it should never match. 
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
+        -- RecordLastChangedUtc not evaluated as it should never match.
+        SELECT d.GeotabId,
+               d.ActiveFrom,
+               d.ActiveTo,
+               d.CentroidLatitude,
+               d.CentroidLongitude,
+               d.Comment,
+               d.Displayed,
+               d.ExternalReference,
+               d.Groups,
+               d.MustIdentifyStops,
+               d.Name,
+               d.Points,
+               d.ZoneTypeIds,
+               d.Version,
+               d.EntityStatus
+        EXCEPT
+        SELECT s.GeotabId,
+               s.ActiveFrom,
+               s.ActiveTo,
+               s.CentroidLatitude,
+               s.CentroidLongitude,
+               s.Comment,
+               s.Displayed,
+               s.ExternalReference,
+               s.Groups,
+               s.MustIdentifyStops,
+               s.Name,
+               s.Points,
+               s.ZoneTypeIds,
+               s.Version,
+               s.EntityStatus
 	) 
 	THEN UPDATE SET
 		d.GeotabId = s.GeotabId,
@@ -3653,10 +3859,15 @@ BEGIN
 			s.RecordLastChangedUtc
 		);
 
-    -- If @SetEntityStatusDeletedForMissingZones is 1 (true) set the EntityStatus to 
-	-- 0 (Deleted) for any records in the Zones2 table for which there is no corresponding
-	-- record with the same id in the stg_Zones2 table.
-    IF @SetEntityStatusDeletedForMissingZones = 1
+    -- If @SetEntityStatusDeletedForMissingZones is 1 (true), set the EntityStatus to 0 (Deleted) for any
+    -- records in the Zones2 table for which there is no corresponding record with the same id in the stg_Zones2
+    -- table:
+    -- - only if stg_Zones2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected;
+    -- - never the sentinel record (id -1), which no feed returns.
+    IF @SetEntityStatusDeletedForMissingZones = 1 AND EXISTS (SELECT 1 FROM dbo.stg_Zones2)
     BEGIN
 		UPDATE d
 		SET EntityStatus = 0,
@@ -3665,7 +3876,9 @@ BEGIN
 		WHERE NOT EXISTS (
 			SELECT 1 FROM dbo.stg_Zones2 s
 			WHERE s.id = d.id
-		);
+		)
+		AND d.EntityStatus <> 0
+		AND d.id <> -1;
     END;
 
     -- Clear staging table.
@@ -3716,12 +3929,17 @@ BEGIN
     USING DeduplicatedStaging AS s
 	-- id is unique key, but GeotabId is the logical key for matching.
     ON d.GeotabId = s.GeotabId
-    WHEN MATCHED AND (
-		-- id not evaluated bacause it is database-generated on insert.
-        ISNULL(d.Comment, '') <> ISNULL(s.Comment, '')
-        OR d.Name <> s.Name
-        OR d.EntityStatus <> s.EntityStatus
-        -- RecordLastChangedUtc not evaluated as it should never match. 
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
+        -- id not evaluated bacause it is database-generated on insert.
+        -- RecordLastChangedUtc not evaluated as it should never match.
+        SELECT d.Comment,
+               d.Name,
+               d.EntityStatus
+        EXCEPT
+        SELECT s.Comment,
+               s.Name,
+               s.EntityStatus
     )
     THEN UPDATE SET
         d.Comment = s.Comment,
@@ -3746,10 +3964,14 @@ BEGIN
             s.RecordLastChangedUtc
         );
     
-    -- If @SetEntityStatusDeletedForMissingZoneTypes is 1 (true), set EntityStatus to 0 (Deleted)
-    -- for any records in ZoneTypes2 where there is no corresponding record with the same GeotabId
-	-- in stg_ZoneTypes2.
-    IF @SetEntityStatusDeletedForMissingZoneTypes = 1
+    -- If @SetEntityStatusDeletedForMissingZoneTypes is 1 (true), set the EntityStatus to 0 (Deleted) for any
+    -- records in the ZoneTypes2 table for which there is no corresponding record with the same GeotabId in the
+    -- stg_ZoneTypes2 table:
+    -- - only if stg_ZoneTypes2 holds rows: a merge repeated after one that already ran (a commit retried
+    --   because its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected.
+    IF @SetEntityStatusDeletedForMissingZoneTypes = 1 AND EXISTS (SELECT 1 FROM dbo.stg_ZoneTypes2)
     BEGIN
         UPDATE d
         SET EntityStatus = 0,
@@ -3758,7 +3980,8 @@ BEGIN
         WHERE NOT EXISTS (
             SELECT 1 FROM dbo.stg_ZoneTypes2 s
             WHERE s.GeotabId = d.GeotabId
-        );
+        )
+        AND d.EntityStatus <> 0;
     END;
     
     -- Clear staging table.
@@ -3768,6 +3991,117 @@ GO
 ALTER AUTHORIZATION ON [dbo].[spMerge_stg_ZoneTypes2] TO  SCHEMA OWNER 
 GO
 GRANT EXECUTE ON [dbo].[spMerge_stg_ZoneTypes2] TO [geotabadapter_client] AS [dbo]
+GO
+/****** Object:  StoredProcedure [dbo].[spResolveExceptionEvents2RuleIds] ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+-- ==========================================================================================
+-- Description:
+--   Fills in the RuleId of ExceptionEvents2 rows that were merged before their rule
+--   reached Rules2. spMerge_stg_ExceptionEvents2 keeps each row's rule GeotabId in
+--   RuleGeotabId and records, in ExceptionEvents2PendingRules, each rule and day of
+--   ActiveFrom that has such rows. For each pending day whose rule is now in Rules2,
+--   newest day first, this procedure sets RuleId, and RecordLastChangedUtc to
+--   @RecordLastChangedUtc, on the rule's rows of that day that have no RuleId yet, and
+--   removes the pending day once it is done.
+--
+-- Notes:
+--  - Bounded per call: at most @MaxRows rows and @MaxDays pending days, so that a call
+--    never works on more than a few days of ExceptionEvents2. The next calls carry on
+--    with what is left.
+--  - A pending day is recorded only for a day that had such rows, so a call never walks
+--    through empty days. Newest day first: recent exceptions are filled in first, and a
+--    rule with a long history waits behind no older day.
+--  - The days are found once per call, with a hash join: the pending days of rules that
+--    never reach Rules2 stay in the table, one per day, and looking each up in Rules2 in
+--    turn would cost every call more as they grow.
+--  - The adapter calls it right after spMerge_stg_ExceptionEvents2, in the same
+--    transaction, with the latest RecordLastChangedUtc of the batch it merged.
+--  - Returns one row: the number of rows updated, and the lowest and highest ActiveFrom
+--    among them (NULL when none).
+-- ==========================================================================================
+CREATE OR ALTER PROCEDURE [dbo].[spResolveExceptionEvents2RuleIds]
+	@RecordLastChangedUtc datetime2(7)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+	DECLARE @MaxRows int = 10000;
+	DECLARE @MaxDays int = 7;
+	DECLARE @rowsLeft int = @MaxRows;
+	DECLARE @seq int = 1;
+	DECLARE @dayCount int;
+	DECLARE @ruleGeotabId nvarchar(50);
+	DECLARE @ruleId bigint;
+	DECLARE @day date;
+	DECLARE @dayStart datetime2(7);
+	DECLARE @dayLast datetime2(7);
+	DECLARE @Days TABLE (
+		Seq int IDENTITY(1, 1) PRIMARY KEY,
+		RuleGeotabId nvarchar(50) COLLATE DATABASE_DEFAULT NOT NULL,
+		RuleId bigint NOT NULL,
+		ActiveFromDay date NOT NULL
+	);
+	DECLARE @Resolved TABLE (ActiveFrom datetime2(7) NOT NULL);
+
+	-- The newest pending days whose rule is now in Rules2. INSERT ... SELECT ... ORDER BY
+	-- assigns the identity values in ORDER BY order.
+	INSERT INTO @Days (RuleGeotabId, RuleId, ActiveFromDay)
+	SELECT TOP (@MaxDays) p.RuleGeotabId, r.id, p.ActiveFromDay
+	FROM dbo.ExceptionEvents2PendingRules AS p
+	INNER JOIN dbo.Rules2 AS r ON r.GeotabId = p.RuleGeotabId
+	ORDER BY p.ActiveFromDay DESC, p.RuleGeotabId
+	OPTION (HASH JOIN);
+	SET @dayCount = @@ROWCOUNT;
+
+	WHILE @seq <= @dayCount AND @rowsLeft > 0
+	BEGIN
+		SELECT @ruleGeotabId = RuleGeotabId, @ruleId = RuleId, @day = ActiveFromDay
+		FROM @Days
+		WHERE Seq = @seq;
+
+		-- The day's first and last datetime2(7) values. The last is 100 ns before the next
+		-- day, except on the last day datetime2 holds, which has no next day.
+		SET @dayStart = CAST(@day AS datetime2(7));
+		IF @day < '9999-12-31'
+			SET @dayLast = DATEADD(NANOSECOND, -100, DATEADD(DAY, 1, @dayStart));
+		ELSE
+			SET @dayLast = '9999-12-31 23:59:59.9999999';
+
+		UPDATE TOP (@rowsLeft) d
+		SET d.RuleId = @ruleId,
+			d.RecordLastChangedUtc = @RecordLastChangedUtc
+		OUTPUT inserted.ActiveFrom INTO @Resolved (ActiveFrom)
+		FROM dbo.ExceptionEvents2 AS d
+		WHERE d.RuleId IS NULL
+		  AND d.RuleGeotabId IS NOT NULL
+		  AND d.RuleGeotabId = @ruleGeotabId
+		  AND d.ActiveFrom >= @dayStart
+		  AND d.ActiveFrom <= @dayLast;
+
+		SET @rowsLeft = @rowsLeft - @@ROWCOUNT;
+		SET @seq = @seq + 1;
+
+		-- A day that gave fewer rows than were allowed is done. Otherwise the next call
+		-- carries on with the same day.
+		IF @rowsLeft > 0
+			DELETE FROM dbo.ExceptionEvents2PendingRules
+			WHERE RuleGeotabId = @ruleGeotabId
+			  AND ActiveFromDay = @day;
+	END
+
+	SELECT
+		CAST(COUNT(*) AS bigint) AS ResolvedCount,
+		MIN(ActiveFrom) AS ActiveFromMin,
+		MAX(ActiveFrom) AS ActiveFromMax
+	FROM @Resolved;
+END;
+GO
+ALTER AUTHORIZATION ON [dbo].[spResolveExceptionEvents2RuleIds] TO  SCHEMA OWNER
+GO
+GRANT EXECUTE ON [dbo].[spResolveExceptionEvents2RuleIds] TO [geotabadapter_client] AS [dbo]
 GO
 /****** Object:  StoredProcedure [dbo].[spStatusData2WithLagLeadLongLatBatch]    Script Date: 2025-05-15 2:00:46 PM ******/
 SET ANSI_NULLS ON
@@ -3791,8 +4125,8 @@ GO
 --		@BufferMinutes: When getting the DateTime range of a batch of unprocessed StatusData 
 --			records, this buffer is applied to either end of the DateTime range when 
 --			selecting LogRecords to use for interpolation such that lag LogRecords can be 
---			obtained for records that are “early” in the batch and lead LogRecords can be 
---			obtained for records that are “late” in the batch.
+--			obtained for records that are "early" in the batch and lead LogRecords can be 
+--			obtained for records that are "late" in the batch.
 -- ==========================================================================================
 CREATE PROCEDURE [dbo].[spStatusData2WithLagLeadLongLatBatch]
 	@MaxDaysPerBatch INT,
@@ -3888,55 +4222,34 @@ BEGIN
 		
 
 		-- ======================================================================================
-		-- STEP 2: 
-		-- Get the max DateTime value from the PRIMARY partition in the StatusData2 table.
-		WITH PartitionMinMax AS (
-			SELECT 
-				P.object_id,
-				P.partition_number,
-				MIN(S.DateTime) AS MinDateTime,
-				MAX(S.DateTime) AS MaxDateTime
-			FROM 
-				sys.partitions P
-			JOIN 
-				[dbo].[StatusData2] S
-			ON 
-				P.object_id = OBJECT_ID('dbo.StatusData2') 
-				AND P.partition_number = $PARTITION.DateTimePartitionFunction_MyGeotabApiAdapter(S.DateTime)
-			WHERE 
-				P.index_id IN (0, 1)  -- 0 = heap, 1 = clustered index
-			GROUP BY 
-				P.object_id, P.partition_number
-		)
+		-- STEP 2:
+		-- Get the max DateTime value from the PRIMARY partition in the StatusData2 table: for each
+		-- partition of StatusData2 on the PRIMARY filegroup, its latest DateTime, found by a seek within
+		-- that partition, rather than by aggregating every StatusData2 record by partition.
 		SELECT @statusData2PrimaryPartitionMaxDateTime = ISNULL(
 			(
-				SELECT MAX(PartitionMinMax.MaxDateTime)
-				FROM (
-					SELECT DISTINCT
-						PartitionMinMax.MaxDateTime
-					FROM 
-						sys.partitions P
-					JOIN 
-						sys.objects T 
-						ON P.object_id = T.object_id
-					JOIN 
-						PartitionMinMax 
-						ON P.object_id = PartitionMinMax.object_id 
-						AND P.partition_number = PartitionMinMax.partition_number
-					JOIN 
-						sys.allocation_units AU 
-						ON P.partition_id = AU.container_id
-					JOIN 
-						sys.data_spaces DS 
-						ON AU.data_space_id = DS.data_space_id
-					JOIN 
-						sys.filegroups FG 
-						ON DS.data_space_id = FG.data_space_id
-					WHERE 
-						T.name = 'StatusData2'
-						AND FG.name = 'PRIMARY'
-						AND AU.type = 1  -- Only include IN_ROW_DATA to avoid duplication.
-				) AS PartitionMinMax
+				SELECT MAX(pm.MaxDateTime)
+				FROM
+					sys.partitions P
+				JOIN
+					sys.allocation_units AU
+					ON P.partition_id = AU.container_id
+				JOIN
+					sys.data_spaces DS
+					ON AU.data_space_id = DS.data_space_id
+				JOIN
+					sys.filegroups FG
+					ON DS.data_space_id = FG.data_space_id
+				CROSS APPLY (
+					SELECT MAX(S.DateTime) AS MaxDateTime
+					FROM [dbo].[StatusData2] S
+					WHERE $PARTITION.DateTimePartitionFunction_MyGeotabApiAdapter(S.DateTime) = P.partition_number
+				) pm
+				WHERE
+					P.object_id = OBJECT_ID('dbo.StatusData2')
+					AND P.index_id IN (0, 1)  -- 0 = heap, 1 = clustered index
+					AND AU.type = 1  -- Only include IN_ROW_DATA to avoid duplication.
+					AND FG.name = 'PRIMARY'
 			), '1900-01-01'); -- Default value if the query result is NULL
 
 		-- Log.
@@ -3949,44 +4262,52 @@ BEGIN
 
 
 		-- ======================================================================================
-		-- STEP 3: 
-		-- Get min and max DateTime values by Device for unprocessed StatusDataLocations2 
-		-- records. Also get associated min and max DateTime values for LogRecords2 records where
-		-- the DateTimes of the LogRecords are greater than or equal to the min DateTimes of the 
-		-- unprocessed StatusDataLocations2 records. Do this ONLY for Devices that have both 
+		-- STEP 3:
+		-- Get min and max DateTime values by Device for unprocessed StatusDataLocations2
+		-- records. Also get each such Device's first and last LogRecords2 DateTime from the
+		-- earliest of those unprocessed DateTimes on. Do this ONLY for Devices that have both
 		-- StatusData and LogRecords. Exclude data from the PRIMARY partition.
+		-- The unprocessed records are aggregated once, into a temporary table, and each Device's
+		-- first and last LogRecords2 DateTime is found by two seeks on IX_LogRecords2_DeviceId_DateTime,
+		-- rather than by aggregating every LogRecords2 record from that earliest DateTime on.
 		DROP TABLE IF EXISTS #TMP_DeviceDataMinMaxDateTimes;
+		DROP TABLE IF EXISTS #TMP_UnprocessedStatusDataMinMax;
 
-		WITH StatusDataMinMax AS (
-			SELECT 
-				sdl.DeviceId,
-				MIN(sdl.DateTime) AS DeviceStatusData2MinDateTime,
-				MAX(sdl.DateTime) AS DeviceStatusData2MaxDateTime
-			FROM dbo.StatusDataLocations2 sdl
-			WHERE sdl.DateTime > @statusData2PrimaryPartitionMaxDateTime
-			  AND sdl.LongLatProcessed = 0
-			GROUP BY sdl.DeviceId
-		),
-		FilteredLogRecords AS (
-			SELECT 
-				lr.DeviceId,
-				MIN(lr.DateTime) AS DeviceLogRecords2MinDateTime,
-				MAX(lr.DateTime) AS DeviceLogRecords2MaxDateTime
-			FROM dbo.LogRecords2 lr
-			WHERE lr.DateTime >= (SELECT MIN(DeviceStatusData2MinDateTime) FROM StatusDataMinMax)
-			GROUP BY lr.DeviceId
-		)
-		SELECT 
+		SELECT
+			sdl.DeviceId,
+			MIN(sdl.DateTime) AS DeviceStatusData2MinDateTime,
+			MAX(sdl.DateTime) AS DeviceStatusData2MaxDateTime
+		INTO #TMP_UnprocessedStatusDataMinMax
+		FROM dbo.StatusDataLocations2 sdl
+		WHERE sdl.DateTime > @statusData2PrimaryPartitionMaxDateTime
+		  AND sdl.LongLatProcessed = 0
+		GROUP BY sdl.DeviceId;
+
+		DECLARE @unprocessedStatusData2LowerBound DATETIME2 = (SELECT MIN(DeviceStatusData2MinDateTime) FROM #TMP_UnprocessedStatusDataMinMax);
+
+		-- CROSS APPLY leaves out a Device with no LogRecords2 record from that DateTime on.
+		SELECT
 			sd.DeviceId,
 			sd.DeviceStatusData2MinDateTime,
 			sd.DeviceStatusData2MaxDateTime,
-			slr.DeviceLogRecords2MinDateTime,
-			slr.DeviceLogRecords2MaxDateTime
+			lrmin.DateTime AS DeviceLogRecords2MinDateTime,
+			lrmax.DateTime AS DeviceLogRecords2MaxDateTime
 		INTO #TMP_DeviceDataMinMaxDateTimes
-		FROM StatusDataMinMax sd
-		INNER JOIN FilteredLogRecords slr
-			ON sd.DeviceId = slr.DeviceId;
-
+		FROM #TMP_UnprocessedStatusDataMinMax sd
+		CROSS APPLY (
+			SELECT TOP (1) lr.DateTime
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = sd.DeviceId
+				AND lr.DateTime >= @unprocessedStatusData2LowerBound
+			ORDER BY lr.DateTime ASC
+		) lrmin
+		CROSS APPLY (
+			SELECT TOP (1) lr.DateTime
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = sd.DeviceId
+				AND lr.DateTime >= @unprocessedStatusData2LowerBound
+			ORDER BY lr.DateTime DESC
+		) lrmax;
 		-- Log.
 		SET @record_count = @@ROWCOUNT;
 		SET @end_time = GETDATE();
@@ -4170,104 +4491,68 @@ BEGIN
 
 		
 		-- ======================================================================================
-		-- Combine steps using CTEs: 
-		WITH LogRecordsForUnprocessedStatusData2Batch AS (
-			-- STEP 8: 
-			-- Get all records from the LogRecords2 table that fall between 
-			-- @bufferedUnprocessedStatusData2BatchMinDateTime and 
-			-- @bufferedUnprocessedStatusData2BatchMaxDateTime to capture additional LogRecords needed 
-			-- for interpolation of the StatusData records near the beginning and end of the batch.		
-			SELECT *
-			FROM LogRecords2 lr
-			WHERE DateTime BETWEEN @bufferedUnprocessedStatusData2BatchMinDateTime 
-				AND @bufferedUnprocessedStatusData2BatchMaxDateTime		
-		),
-		LogRecordsWithLeads AS (
-			-- STEP 9: 
-			-- Get all records from LogRecordsForUnprocessedStatusData2Batch and add the
-			-- LeadDateTime, LeadLatitude and LeadLongitude to each record.
-			SELECT *,
-				LEAD(DateTime) OVER (PARTITION BY DeviceId ORDER BY DateTime) AS LeadDateTime,
-				LEAD(Latitude) OVER (PARTITION BY DeviceId ORDER BY DateTime) AS LeadLatitude,
-				LEAD(Longitude) OVER (PARTITION BY DeviceId ORDER BY DateTime) AS LeadLongitude
-			FROM LogRecordsForUnprocessedStatusData2Batch lrb
-		)
-		-- STEP 10:
-		-- Join the LogRecordsWithLeads to the records in the #TMP_UnprocessedStatusData2Batch where 
-		-- the DeviceIds match and the DateTime of the StatusData2 record falls within the 
-		-- DateTime-to-LeadDateTime range of the LogRecord2 record. Filter-out any duplicate values 
-		-- which may be present in cases where a LogRecord-StatusData record pair have the exact 
-		-- same DateTime values. In such cases, discard the "lead" LogRecord and keep the "lag" 
-		-- LogRecord as its location coordinates will be reflective of the actual location of the 
-		-- subject Device at the timestamp. Note that any records from the #TMP_UnprocessedStatusData2Batch
-		-- that don't have matching LogRecordsWithLeads value (and would not otherwise be excluded
-		-- by the duplicate check) will be included. This is to avoid the situation in which the
-		-- combination of data + @maxDaysPerBatchValue + @maxBatchSizeValue + @bufferMinutesValue might result
-		-- in no records being returned and therefore rendeing this procedure effectively unable 
-		-- to process any further data.  
+		-- STEPS 8-10:
+		-- For each record in #TMP_UnprocessedStatusData2Batch, seek its Device's LogRecords2 records on
+		-- IX_LogRecords2_DeviceId_DateTime: the one at the same DateTime (e), the latest one before
+		-- it (p), not before @bufferedUnprocessedStatusData2BatchMinDateTime, and the earliest one
+		-- after it (n), not after @bufferedUnprocessedStatusData2BatchMaxDateTime. Only the batch's
+		-- Devices are read. The lag and lead LogRecords are chosen from these (k):
+		--   1: e and n: lag e, lead n. Where a LogRecord-StatusData record pair have the exact same
+		--      DateTime values, the LogRecord at that DateTime is the lag, as its location coordinates
+		--      will be reflective of the actual location of the subject Device at the timestamp.
+		--   2: e, no n, and p: lag p, lead e.
+		--   3: e only: lag e, no lead.
+		--   4: no e, and p: lag p, lead n (no lead when there is no n).
+		--   Otherwise: no lag and no lead.
+		-- Records from #TMP_UnprocessedStatusData2Batch with no lag are still returned. This is to
+		-- avoid the situation in which the combination of data + @maxDaysPerBatchValue +
+		-- @maxBatchSizeValue + @bufferMinutesValue might result in no records being returned and
+		-- therefore rendering this procedure effectively unable to process any further data.
 		SELECT sdb.id,
 			sdb.GeotabId,
 			sdb.DateTime AS StatusDataDateTime,
 			sdb.DeviceId,
-			CASE
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.DateTime
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.DateTime
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.DateTime
-				ELSE NULL 
-			END AS LagDateTime,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.Latitude
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.Latitude
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.Latitude
-				ELSE NULL
-			END AS LagLatitude,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.Longitude
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.Longitude
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.Longitude
-				ELSE NULL
-			END AS LagLongitude,
-			CASE
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.Speed
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.Speed
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.Speed
-				ELSE NULL
-			END AS LagSpeed,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.LeadDateTime
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.LeadDateTime
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.LeadDateTime
-				ELSE NULL
-			END AS LeadDateTime,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.LeadLatitude
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.LeadLatitude
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.LeadLatitude
-				ELSE NULL
-			END AS LeadLatitude,
-			CASE 
-				WHEN lrwl1.DeviceId IS NOT NULL THEN lrwl1.LeadLongitude
-				WHEN lrwl2.DeviceId IS NOT NULL THEN lrwl2.LeadLongitude
-				WHEN lrwl3.DeviceId IS NOT NULL THEN lrwl3.LeadLongitude
-				ELSE NULL
-			END AS LeadLongitude,
+			CASE c.k WHEN 1 THEN e.DateTime WHEN 3 THEN e.DateTime WHEN 2 THEN p.DateTime WHEN 4 THEN p.DateTime END AS LagDateTime,
+			CASE c.k WHEN 1 THEN e.Latitude WHEN 3 THEN e.Latitude WHEN 2 THEN p.Latitude WHEN 4 THEN p.Latitude END AS LagLatitude,
+			CASE c.k WHEN 1 THEN e.Longitude WHEN 3 THEN e.Longitude WHEN 2 THEN p.Longitude WHEN 4 THEN p.Longitude END AS LagLongitude,
+			CASE c.k WHEN 1 THEN e.Speed WHEN 3 THEN e.Speed WHEN 2 THEN p.Speed WHEN 4 THEN p.Speed END AS LagSpeed,
+			CASE c.k WHEN 1 THEN n.DateTime WHEN 2 THEN e.DateTime WHEN 4 THEN n.DateTime END AS LeadDateTime,
+			CASE c.k WHEN 1 THEN n.Latitude WHEN 2 THEN e.Latitude WHEN 4 THEN n.Latitude END AS LeadLatitude,
+			CASE c.k WHEN 1 THEN n.Longitude WHEN 2 THEN e.Longitude WHEN 4 THEN n.Longitude END AS LeadLongitude,
 			sdb.LogRecords2MinDateTime,
-			sdb.LogRecords2MaxDateTime
+			sdb.LogRecords2MaxDateTime,
+			sdb.DeviceLogRecords2MinDateTime,
+			sdb.DeviceLogRecords2MaxDateTime
 		FROM #TMP_UnprocessedStatusData2Batch sdb
-		LEFT JOIN LogRecordsWithLeads lrwl1 
-			ON sdb.DeviceId = lrwl1.DeviceId
-				AND sdb.DateTime = lrwl1.DateTime
-				AND sdb.DateTime <= lrwl1.LeadDateTime
-		LEFT JOIN LogRecordsWithLeads lrwl2 
-			ON sdb.DeviceId = lrwl2.DeviceId
-				AND sdb.DateTime > lrwl2.DateTime
-				AND sdb.DateTime <= lrwl2.LeadDateTime
-		LEFT JOIN LogRecordsWithLeads lrwl3 
-			ON sdb.DeviceId = lrwl3.DeviceId
-				AND sdb.DateTime >= lrwl3.DateTime
-				AND lrwl3.LeadDateTime IS NULL
+		OUTER APPLY (
+			SELECT TOP (1) lr.DateTime, lr.Latitude, lr.Longitude, lr.Speed
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = sdb.DeviceId
+				AND lr.DateTime = sdb.DateTime
+		) e
+		OUTER APPLY (
+			SELECT TOP (1) lr.DateTime, lr.Latitude, lr.Longitude, lr.Speed
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = sdb.DeviceId
+				AND lr.DateTime < sdb.DateTime
+				AND lr.DateTime >= @bufferedUnprocessedStatusData2BatchMinDateTime
+			ORDER BY lr.DateTime DESC
+		) p
+		OUTER APPLY (
+			SELECT TOP (1) lr.DateTime, lr.Latitude, lr.Longitude, lr.Speed
+			FROM dbo.LogRecords2 lr
+			WHERE lr.DeviceId = sdb.DeviceId
+				AND lr.DateTime > sdb.DateTime
+				AND lr.DateTime <= @bufferedUnprocessedStatusData2BatchMaxDateTime
+			ORDER BY lr.DateTime ASC
+		) n
+		CROSS APPLY (SELECT CASE
+				WHEN e.DateTime IS NOT NULL AND n.DateTime IS NOT NULL THEN 1
+				WHEN e.DateTime IS NOT NULL AND p.DateTime IS NOT NULL THEN 2
+				WHEN e.DateTime IS NOT NULL THEN 3
+				WHEN p.DateTime IS NOT NULL THEN 4
+			END AS k) c
 		ORDER BY sdb.DateTime;
-		
 		-- Log.
 		SET @record_count = @@ROWCOUNT;
 		SET @end_time = GETDATE();
@@ -4283,6 +4568,7 @@ BEGIN
 		DROP TABLE IF EXISTS #TMP_DeviceDataMinMaxDateTimes;
 		DROP TABLE IF EXISTS #TMP_BatchStatusDataLocationIds;
 		DROP TABLE IF EXISTS #TMP_UnprocessedStatusData2Batch;
+		DROP TABLE IF EXISTS #TMP_UnprocessedStatusDataMinMax;
 
 		-- Log.
 		SET @end_time = GETDATE();
@@ -4302,6 +4588,7 @@ BEGIN
 		DROP TABLE IF EXISTS #TMP_DeviceDataMinMaxDateTimes;
 		DROP TABLE IF EXISTS #TMP_BatchStatusDataLocationIds;
 		DROP TABLE IF EXISTS #TMP_UnprocessedStatusData2Batch;
+		DROP TABLE IF EXISTS #TMP_UnprocessedStatusDataMinMax;
 
         -- Rethrow the error
         THROW;
@@ -4432,20 +4719,34 @@ BEGIN
     MERGE dbo.DeviceStatusInfo2 AS d
     USING DeduplicatedStaging AS s
     ON d.id = s.id -- id is unique key and logical key for matching. 
-    WHEN MATCHED AND (
-		d.GeotabId <> s.GeotabId
-		OR d.Bearing <> s.Bearing
-		OR d.CurrentStateDuration <> s.CurrentStateDuration
-		OR d.[DateTime] <> s.[DateTime]
-		OR d.DeviceId <> s.DeviceId
-		OR ISNULL(d.DriverId, -1) <> ISNULL(s.DriverId, -1)
-		OR d.IsDeviceCommunicating <> s.IsDeviceCommunicating
-		OR d.IsDriving <> s.IsDriving
-		OR d.IsHistoricLastDriver <> s.IsHistoricLastDriver
-		OR d.Latitude <> s.Latitude
-		OR d.Longitude <> s.Longitude
-		OR d.Speed <> s.Speed
-        -- RecordLastChangedUtc not evaluated as it should never match. 
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
+        -- RecordLastChangedUtc not evaluated as it should never match.
+        SELECT d.GeotabId,
+               d.Bearing,
+               d.CurrentStateDuration,
+               d.[DateTime],
+               d.DeviceId,
+               d.DriverId,
+               d.IsDeviceCommunicating,
+               d.IsDriving,
+               d.IsHistoricLastDriver,
+               d.Latitude,
+               d.Longitude,
+               d.Speed
+        EXCEPT
+        SELECT s.GeotabId,
+               s.Bearing,
+               s.CurrentStateDuration,
+               s.[DateTime],
+               s.DeviceId,
+               s.DriverId,
+               s.IsDeviceCommunicating,
+               s.IsDriving,
+               s.IsHistoricLastDriver,
+               s.Latitude,
+               s.Longitude,
+               s.Speed
     )
     THEN UPDATE SET
         d.GeotabId = s.GeotabId,
@@ -5604,14 +5905,21 @@ BEGIN
         MERGE INTO dbo.DVIRDefectRemarks2 AS d
         USING #TMP_DeduplicatedStagingData AS s
         ON d.id = s.id
-        WHEN MATCHED AND (
-            ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
-            ISNULL(d.DVIRDefectId, '00000000-0000-0000-0000-000000000000') <> ISNULL(s.DVIRDefectId, '00000000-0000-0000-0000-000000000000') OR
+        WHEN MATCHED AND EXISTS (
+            -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
             -- DVIRLogDateTime not evaluated because movers were deleted.
-            ISNULL(d.[DateTime], '1900-01-01') <> ISNULL(s.[DateTime], '1900-01-01') OR
-			ISNULL(d.Remark, '') <> ISNULL(s.Remark, '') OR
-            ISNULL(d.RemarkUserId, -1) <> ISNULL(s.RemarkUserId, -1)
-            -- RecordLastChangedUtc not evaluated as it should never match. 
+            -- RecordLastChangedUtc not evaluated as it should never match.
+            SELECT d.GeotabId,
+                   d.DVIRDefectId,
+                   d.[DateTime],
+                   d.Remark,
+                   d.RemarkUserId
+            EXCEPT
+            SELECT s.GeotabId,
+                   s.DVIRDefectId,
+                   s.[DateTime],
+                   s.Remark,
+                   s.RemarkUserId
         )
         THEN UPDATE SET
             d.GeotabId = s.GeotabId,
@@ -5797,26 +6105,46 @@ BEGIN
     USING DeduplicatedStaging AS s
 	-- id is unique key and logical key for matching. 
     ON d.id = s.id
-    WHEN MATCHED AND (
-        ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
-        d.DriverId <> s.DriverId OR
-        ISNULL(d.CycleAvailabilities, '') <> ISNULL(s.CycleAvailabilities, '') OR
-        ISNULL(d.CycleDrivingTicks, -1) <> ISNULL(s.CycleDrivingTicks, -1) OR
-        ISNULL(d.CycleTicks, -1) <> ISNULL(s.CycleTicks, -1) OR
-        ISNULL(d.CycleRestTicks, -1) <> ISNULL(s.CycleRestTicks, -1) OR
-        ISNULL(d.DrivingBreakDurationTicks, -1) <> ISNULL(s.DrivingBreakDurationTicks, -1) OR
-        ISNULL(d.DrivingTicks, -1) <> ISNULL(s.DrivingTicks, -1) OR
-        ISNULL(d.DutyTicks, -1) <> ISNULL(s.DutyTicks, -1) OR
-        ISNULL(d.DutySinceCycleRestTicks, -1) <> ISNULL(s.DutySinceCycleRestTicks, -1) OR
-        ISNULL(d.Is16HourExemptionAvailable, 0) <> ISNULL(s.Is16HourExemptionAvailable, 0) OR
-        ISNULL(d.IsAdverseDrivingApplied, 0) <> ISNULL(s.IsAdverseDrivingApplied, 0) OR
-        ISNULL(d.IsAdverseDrivingExemptionAvailable, 0) <> ISNULL(s.IsAdverseDrivingExemptionAvailable, 0) OR
-        ISNULL(d.IsOffDutyDeferralExemptionAvailable, 0) <> ISNULL(s.IsOffDutyDeferralExemptionAvailable, 0) OR
-        ISNULL(d.IsRailroadExemptionAvailable, 0) <> ISNULL(s.IsRailroadExemptionAvailable, 0) OR
-        ISNULL(d.Recap, '') <> ISNULL(s.Recap, '') OR
-        ISNULL(d.RestTicks, -1) <> ISNULL(s.RestTicks, -1) OR
-        ISNULL(d.WorkdayTicks, -1) <> ISNULL(s.WorkdayTicks, -1)
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
         -- RecordLastChangedUtc not evaluated as it should never match.
+        SELECT d.GeotabId,
+               d.DriverId,
+               d.CycleAvailabilities,
+               d.CycleDrivingTicks,
+               d.CycleTicks,
+               d.CycleRestTicks,
+               d.DrivingBreakDurationTicks,
+               d.DrivingTicks,
+               d.DutyTicks,
+               d.DutySinceCycleRestTicks,
+               d.Is16HourExemptionAvailable,
+               d.IsAdverseDrivingApplied,
+               d.IsAdverseDrivingExemptionAvailable,
+               d.IsOffDutyDeferralExemptionAvailable,
+               d.IsRailroadExemptionAvailable,
+               d.Recap,
+               d.RestTicks,
+               d.WorkdayTicks
+        EXCEPT
+        SELECT s.GeotabId,
+               s.DriverId,
+               s.CycleAvailabilities,
+               s.CycleDrivingTicks,
+               s.CycleTicks,
+               s.CycleRestTicks,
+               s.DrivingBreakDurationTicks,
+               s.DrivingTicks,
+               s.DutyTicks,
+               s.DutySinceCycleRestTicks,
+               s.Is16HourExemptionAvailable,
+               s.IsAdverseDrivingApplied,
+               s.IsAdverseDrivingExemptionAvailable,
+               s.IsOffDutyDeferralExemptionAvailable,
+               s.IsRailroadExemptionAvailable,
+               s.Recap,
+               s.RestTicks,
+               s.WorkdayTicks
     )
     THEN UPDATE SET
         d.GeotabId = s.GeotabId,
@@ -5941,6 +6269,12 @@ CREATE NONCLUSTERED INDEX [IX_FuelAndEnergyUsed2_DateTime_Device] ON [dbo].[Fuel
 )WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [DateTimePartitionScheme_MyGeotabApiAdapter]([DateTime])
 GO
 
+CREATE UNIQUE NONCLUSTERED INDEX [UI_FuelAndEnergyUsed2_Id] ON [dbo].[FuelAndEnergyUsed2]
+(
+	[id] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, IGNORE_DUP_KEY = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
+GO
+
 ALTER TABLE [dbo].[FuelAndEnergyUsed2]  WITH NOCHECK ADD  CONSTRAINT [FK_FuelAndEnergyUsed2_Devices2] FOREIGN KEY([DeviceId])
 REFERENCES [dbo].[Devices2] ([id])
 GO
@@ -6041,16 +6375,25 @@ BEGIN
 		USING #TMP_DeduplicatedStagingData AS s
 		-- id is unique key and logical key for matching. 
 		ON d.id = s.id
-		WHEN MATCHED AND (
-			ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
+		WHEN MATCHED AND EXISTS (
+			-- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
 			-- DateTime not evaluated because movers were deleted.
-			ISNULL(d.DeviceId, -1) <> ISNULL(s.DeviceId, -1) OR
-			ISNULL(d.TotalEnergyUsedKwh, -1.0) <> ISNULL(s.TotalEnergyUsedKwh, -1.0) OR
-			ISNULL(d.TotalFuelUsed, -1.0) <> ISNULL(s.TotalFuelUsed, -1.0) OR
-			ISNULL(d.TotalIdlingEnergyUsedKwh, -1.0) <> ISNULL(s.TotalIdlingEnergyUsedKwh, -1.0) OR
-			ISNULL(d.TotalIdlingFuelUsedL, -1.0) <> ISNULL(s.TotalIdlingFuelUsedL, -1.0) OR
-			ISNULL(d.[Version], -1) <> ISNULL(s.[Version], -1) 
-			-- RecordLastChangedUtc not evaluated as it should never match. 
+			-- RecordLastChangedUtc not evaluated as it should never match.
+			SELECT d.GeotabId,
+			       d.DeviceId,
+			       d.TotalEnergyUsedKwh,
+			       d.TotalFuelUsed,
+			       d.TotalIdlingEnergyUsedKwh,
+			       d.TotalIdlingFuelUsedL,
+			       d.[Version]
+			EXCEPT
+			SELECT s.GeotabId,
+			       s.DeviceId,
+			       s.TotalEnergyUsedKwh,
+			       s.TotalFuelUsed,
+			       s.TotalIdlingEnergyUsedKwh,
+			       s.TotalIdlingFuelUsedL,
+			       s.[Version]
 		)
 		THEN UPDATE SET
 			d.GeotabId = s.GeotabId,
@@ -6201,22 +6544,37 @@ BEGIN
         MERGE INTO dbo.DVIRDefects2 AS d
         USING #TMP_DeduplicatedStagingData AS s
         ON d.id = s.id
-        WHEN MATCHED AND (
-            ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
-            ISNULL(d.DVIRLogId, '00000000-0000-0000-0000-000000000000') <> ISNULL(s.DVIRLogId, '00000000-0000-0000-0000-000000000000') OR
+        WHEN MATCHED AND EXISTS (
+            -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
             -- DVIRLogDateTime not evaluated because movers were deleted.
-            ISNULL(d.DefectListAssetType, '') <> ISNULL(s.DefectListAssetType, '') OR
-            ISNULL(d.DefectListId, '') <> ISNULL(s.DefectListId, '') OR
-            ISNULL(d.DefectListName, '') <> ISNULL(s.DefectListName, '') OR
-            ISNULL(d.PartId, '') <> ISNULL(s.PartId, '') OR
-            ISNULL(d.PartName, '') <> ISNULL(s.PartName, '') OR
-            ISNULL(d.DefectId, '') <> ISNULL(s.DefectId, '') OR
-            ISNULL(d.DefectName, '') <> ISNULL(s.DefectName, '') OR
-            ISNULL(d.DefectSeverityId, -99) <> ISNULL(s.DefectSeverityId, -99) OR
-            ISNULL(d.RepairDateTime, '1900-01-01') <> ISNULL(s.RepairDateTime, '1900-01-01') OR
-            ISNULL(d.RepairStatusId, -99) <> ISNULL(s.RepairStatusId, -99) OR
-            ISNULL(d.RepairUserId, -1) <> ISNULL(s.RepairUserId, -1)
-            -- RecordLastChangedUtc not evaluated as it should never match. 
+            -- RecordLastChangedUtc not evaluated as it should never match.
+            SELECT d.GeotabId,
+                   d.DVIRLogId,
+                   d.DefectListAssetType,
+                   d.DefectListId,
+                   d.DefectListName,
+                   d.PartId,
+                   d.PartName,
+                   d.DefectId,
+                   d.DefectName,
+                   d.DefectSeverityId,
+                   d.RepairDateTime,
+                   d.RepairStatusId,
+                   d.RepairUserId
+            EXCEPT
+            SELECT s.GeotabId,
+                   s.DVIRLogId,
+                   s.DefectListAssetType,
+                   s.DefectListId,
+                   s.DefectListName,
+                   s.PartId,
+                   s.PartName,
+                   s.DefectId,
+                   s.DefectName,
+                   s.DefectSeverityId,
+                   s.RepairDateTime,
+                   s.RepairStatusId,
+                   s.RepairUserId
         )
         THEN UPDATE SET
             d.GeotabId = s.GeotabId,
@@ -6286,7 +6644,7 @@ BEGIN
             r.[DateTime],
             r.Remark, 
             r.RemarkUserId, 
-            r.RecordLastChangedUtc
+            s.RecordLastChangedUtc -- Written again now: use the staged parent's stamp, not the old one
         FROM #TMP_DVIRDefectRemarks2ToReattach r
         INNER JOIN #TMP_DeduplicatedStagingData s ON r.DVIRDefectId = s.id;
 
@@ -6419,31 +6777,55 @@ BEGIN
 		USING #TMP_DeduplicatedStagingData AS s
 		-- id is unique key and logical key for matching. 
 		ON d.id = s.id
-		WHEN MATCHED AND (
-			ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
-			ISNULL(d.AuthorityAddress, '') <> ISNULL(s.AuthorityAddress, '') OR
-			ISNULL(d.AuthorityName, '') <> ISNULL(s.AuthorityName, '') OR
-			ISNULL(d.CertifiedByUserId, -1) <> ISNULL(s.CertifiedByUserId, -1) OR
-			ISNULL(d.CertifiedDate, '1900-01-01') <> ISNULL(s.CertifiedDate, '1900-01-01') OR
-			ISNULL(d.CertifyRemark, '') <> ISNULL(s.CertifyRemark, '') OR
+		WHEN MATCHED AND EXISTS (
+			-- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
 			-- DateTime not evaluated because movers were deleted.
-			ISNULL(d.DeviceId, -1) <> ISNULL(s.DeviceId, -1) OR
-			ISNULL(d.DriverId, -1) <> ISNULL(s.DriverId, -1) OR
-			ISNULL(d.DriverRemark, '') <> ISNULL(s.DriverRemark, '') OR
-			ISNULL(d.DurationTicks, -1) <> ISNULL(s.DurationTicks, -1) OR
-			ISNULL(d.EngineHours, -1.0) <> ISNULL(s.EngineHours, -1.0) OR
-			ISNULL(d.IsSafeToOperate, 0) <> ISNULL(s.IsSafeToOperate, 0) OR
-			ISNULL(d.LoadHeight, -1.0) <> ISNULL(s.LoadHeight, -1.0) OR
-			ISNULL(d.LoadWidth, -1.0) <> ISNULL(s.LoadWidth, -1.0) OR
-			ISNULL(d.LocationLatitude, -999.0) <> ISNULL(s.LocationLatitude, -999.0) OR
-			ISNULL(d.LocationLongitude, -999.0) <> ISNULL(s.LocationLongitude, -999.0) OR
-			ISNULL(d.LogType, '') <> ISNULL(s.LogType, '') OR
-			ISNULL(d.Odometer, -999.0) <> ISNULL(s.Odometer, -999.0) OR
-			ISNULL(d.RepairDate, '1900-01-01') <> ISNULL(s.RepairDate, '1900-01-01') OR
-			ISNULL(d.RepairedByUserId, -1) <> ISNULL(s.RepairedByUserId, -1) OR
-			ISNULL(d.RepairRemark, '') <> ISNULL(s.RepairRemark, '') OR
-			ISNULL(d.Version, -1) <> ISNULL(s.Version, -1) 
-			-- RecordLastChangedUtc not evaluated as it should never match. 
+			-- RecordLastChangedUtc not evaluated as it should never match.
+			SELECT d.GeotabId,
+			       d.AuthorityAddress,
+			       d.AuthorityName,
+			       d.CertifiedByUserId,
+			       d.CertifiedDate,
+			       d.CertifyRemark,
+			       d.DeviceId,
+			       d.DriverId,
+			       d.DriverRemark,
+			       d.DurationTicks,
+			       d.EngineHours,
+			       d.IsSafeToOperate,
+			       d.LoadHeight,
+			       d.LoadWidth,
+			       d.LocationLatitude,
+			       d.LocationLongitude,
+			       d.LogType,
+			       d.Odometer,
+			       d.RepairDate,
+			       d.RepairedByUserId,
+			       d.RepairRemark,
+			       d.Version
+			EXCEPT
+			SELECT s.GeotabId,
+			       s.AuthorityAddress,
+			       s.AuthorityName,
+			       s.CertifiedByUserId,
+			       s.CertifiedDate,
+			       s.CertifyRemark,
+			       s.DeviceId,
+			       s.DriverId,
+			       s.DriverRemark,
+			       s.DurationTicks,
+			       s.EngineHours,
+			       s.IsSafeToOperate,
+			       s.LoadHeight,
+			       s.LoadWidth,
+			       s.LocationLatitude,
+			       s.LocationLongitude,
+			       s.LogType,
+			       s.Odometer,
+			       s.RepairDate,
+			       s.RepairedByUserId,
+			       s.RepairRemark,
+			       s.Version
 		)
 		THEN UPDATE SET
             d.GeotabId = s.GeotabId,
@@ -6562,7 +6944,7 @@ BEGIN
             r.RepairDateTime, 
 			r.RepairStatusId, 
 			r.RepairUserId, 
-			r.RecordLastChangedUtc
+			s.RecordLastChangedUtc -- Written again now: use the staged parent's stamp, not the old one
         FROM #TMP_DVIRDefects2ToReattach r
         INNER JOIN #TMP_DeduplicatedStagingData s ON r.DVIRLogId = s.id;		
 
@@ -6585,7 +6967,7 @@ BEGIN
 			r.[DateTime],
             r.Remark, 
 			r.RemarkUserId, 
-			r.RecordLastChangedUtc
+			s.RecordLastChangedUtc -- Written again now: use the staged parent's stamp, not the old one
         FROM #TMP_DVIRDefectRemarks2ToReattach r
         INNER JOIN #TMP_DVIRDefects2ToReattach d ON r.DVIRDefectId = d.id
         INNER JOIN #TMP_DeduplicatedStagingData s ON d.DVIRLogId = s.id;
@@ -6683,7 +7065,7 @@ CREATE TABLE [dbo].[DutyStatusLogs2](
 	[UserHosRuleSet] [nvarchar](max) NULL,
 	[VerifyDateTime] [datetime2](7) NULL,
 	[Version] [bigint] NULL,
-	[RecordCreationTimeUtc] [datetime2](7) NOT NULL,
+	[RecordLastChangedUtc] [datetime2](7) NOT NULL,
  CONSTRAINT [PK_DutyStatusLogs2] PRIMARY KEY CLUSTERED 
 (
 	[DateTime] ASC,
@@ -6710,9 +7092,9 @@ CREATE NONCLUSTERED INDEX [IX_DutyStatusLogs2_EditRequestedByUserId] ON [dbo].[D
 )WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [DateTimePartitionScheme_MyGeotabApiAdapter]([DateTime])
 GO
 
-CREATE NONCLUSTERED INDEX [IX_DutyStatusLogs2_RecordCreationTimeUtc] ON [dbo].[DutyStatusLogs2]
+CREATE NONCLUSTERED INDEX [IX_DutyStatusLogs2_RecordLastChangedUtc] ON [dbo].[DutyStatusLogs2]
 (
-	[RecordCreationTimeUtc] ASC
+	[RecordLastChangedUtc] ASC
 )WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [DateTimePartitionScheme_MyGeotabApiAdapter]([DateTime])
 GO
 
@@ -6785,14 +7167,14 @@ CREATE TABLE [dbo].[stg_DutyStatusLogs2](
 	[UserHosRuleSet] [nvarchar](max) NULL,
 	[VerifyDateTime] [datetime2](7) NULL,
 	[Version] [bigint] NULL,
-	[RecordCreationTimeUtc] [datetime2](7) NOT NULL
+	[RecordLastChangedUtc] [datetime2](7) NOT NULL
 ) ON [PRIMARY]
 GO
 
-CREATE NONCLUSTERED INDEX [IX_stg_DutyStatusLogs2_RecordCreationTimeUtc] ON [dbo].[stg_DutyStatusLogs2]
+CREATE NONCLUSTERED INDEX [IX_stg_DutyStatusLogs2_RecordLastChangedUtc] ON [dbo].[stg_DutyStatusLogs2]
 (
 	[id] ASC,
-	[RecordCreationTimeUtc] ASC
+	[RecordLastChangedUtc] ASC
 )WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY]
 GO
 
@@ -6834,13 +7216,13 @@ BEGIN
 		BEGIN TRANSACTION;
 
 		-- De-duplicate staging table by selecting the latest record per id.
-		-- Uses ROW_NUMBER() partitioned by id, ordering by RecordCreationTimeUtc descending.
+		-- Uses ROW_NUMBER() partitioned by id, ordering by RecordLastChangedUtc descending.
 		INSERT INTO #TMP_DeduplicatedStagingData
 		SELECT *
 		FROM (
 			SELECT
 				stg.*,
-				ROW_NUMBER() OVER (PARTITION BY stg.id ORDER BY stg.RecordCreationTimeUtc DESC) AS rownum
+				ROW_NUMBER() OVER (PARTITION BY stg.id ORDER BY stg.RecordLastChangedUtc DESC) AS rownum
 			FROM dbo.stg_DutyStatusLogs2 stg
 		) AS sub
 		WHERE sub.rownum = 1;
@@ -6862,41 +7244,74 @@ BEGIN
 		USING #TMP_DeduplicatedStagingData AS s
 		-- id is unique key and logical key for matching. 
 		ON d.id = s.id
-		WHEN MATCHED AND (
-			ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
-			ISNULL(d.Annotations, '') <> ISNULL(s.Annotations, '') OR
-			ISNULL(d.CoDrivers, '') <> ISNULL(s.CoDrivers, '') OR
+		WHEN MATCHED AND EXISTS (
+			-- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
 			-- DateTime not evaluated because movers were deleted.
-			ISNULL(d.DeferralMinutes, -1) <> ISNULL(s.DeferralMinutes, -1) OR
-			ISNULL(d.DeferralStatus, '') <> ISNULL(s.DeferralStatus, '') OR			
-			-- ISNULL(d.DeferralStatusId, -1) <> ISNULL(s.DeferralStatusId, -1) OR
-			ISNULL(d.DeviceId, -1) <> ISNULL(s.DeviceId, -1) OR
-			ISNULL(d.DistanceSinceValidCoordinates, -1.0) <> ISNULL(s.DistanceSinceValidCoordinates, -1.0) OR
-			ISNULL(d.DriverId, -1) <> ISNULL(s.DriverId, -1) OR
-			ISNULL(d.EditDateTime, '1900-01-01') <> ISNULL(s.EditDateTime, '1900-01-01') OR
-			ISNULL(d.EditRequestedByUserId, -1) <> ISNULL(s.EditRequestedByUserId, -1) OR
-			ISNULL(d.EngineHours, -999.0) <> ISNULL(s.EngineHours, -999.0) OR
-			ISNULL(d.EventCheckSum, -1) <> ISNULL(s.EventCheckSum, -1) OR
-			ISNULL(d.EventCode, -1) <> ISNULL(s.EventCode, -1) OR
-			ISNULL(d.EventRecordStatus, -1) <> ISNULL(s.EventRecordStatus, -1) OR
-			ISNULL(d.EventType, -1) <> ISNULL(s.EventType, -1) OR
-			ISNULL(d.IsHidden, 0) <> ISNULL(s.IsHidden, 0) OR
-			ISNULL(d.IsIgnored, 0) <> ISNULL(s.IsIgnored, 0) OR
-			ISNULL(d.IsTransitioning, 0) <> ISNULL(s.IsTransitioning, 0) OR
-			ISNULL(d.Location, '') <> ISNULL(s.Location, '') OR
-			ISNULL(d.LocationX, -999.0) <> ISNULL(s.LocationX, -999.0) OR
-			ISNULL(d.LocationY, -999.0) <> ISNULL(s.LocationY, -999.0) OR
-			ISNULL(d.Malfunction, '') <> ISNULL(s.Malfunction, '') OR
-			ISNULL(d.Odometer, -999.0) <> ISNULL(s.Odometer, -999.0) OR
-			ISNULL(d.Origin, '') <> ISNULL(s.Origin, '') OR
-			ISNULL(d.ParentId, -1) <> ISNULL(s.ParentId, -1) OR
-			ISNULL(d.Sequence, -1) <> ISNULL(s.Sequence, -1) OR
-			ISNULL(d.State, '') <> ISNULL(s.State, '') OR
-			ISNULL(d.Status, '') <> ISNULL(s.Status, '') OR
-			ISNULL(d.UserHosRuleSet, '') <> ISNULL(s.UserHosRuleSet, '') OR
-			ISNULL(d.VerifyDateTime, '1900-01-01') <> ISNULL(s.VerifyDateTime, '1900-01-01') OR
-			ISNULL(d.[Version], -1) <> ISNULL(s.[Version], -1) 
-			-- RecordCreationTimeUtc not evaluated as it should never match. 
+			-- DeferralStatusId not evaluated.
+			-- RecordLastChangedUtc not evaluated as it should never match.
+			SELECT d.GeotabId,
+			       d.Annotations,
+			       d.CoDrivers,
+			       d.DeferralMinutes,
+			       d.DeferralStatus,
+			       d.DeviceId,
+			       d.DistanceSinceValidCoordinates,
+			       d.DriverId,
+			       d.EditDateTime,
+			       d.EditRequestedByUserId,
+			       d.EngineHours,
+			       d.EventCheckSum,
+			       d.EventCode,
+			       d.EventRecordStatus,
+			       d.EventType,
+			       d.IsHidden,
+			       d.IsIgnored,
+			       d.IsTransitioning,
+			       d.Location,
+			       d.LocationX,
+			       d.LocationY,
+			       d.Malfunction,
+			       d.Odometer,
+			       d.Origin,
+			       d.ParentId,
+			       d.Sequence,
+			       d.State,
+			       d.Status,
+			       d.UserHosRuleSet,
+			       d.VerifyDateTime,
+			       d.[Version]
+			EXCEPT
+			SELECT s.GeotabId,
+			       s.Annotations,
+			       s.CoDrivers,
+			       s.DeferralMinutes,
+			       s.DeferralStatus,
+			       s.DeviceId,
+			       s.DistanceSinceValidCoordinates,
+			       s.DriverId,
+			       s.EditDateTime,
+			       s.EditRequestedByUserId,
+			       s.EngineHours,
+			       s.EventCheckSum,
+			       s.EventCode,
+			       s.EventRecordStatus,
+			       s.EventType,
+			       s.IsHidden,
+			       s.IsIgnored,
+			       s.IsTransitioning,
+			       s.Location,
+			       s.LocationX,
+			       s.LocationY,
+			       s.Malfunction,
+			       s.Odometer,
+			       s.Origin,
+			       s.ParentId,
+			       s.Sequence,
+			       s.State,
+			       s.Status,
+			       s.UserHosRuleSet,
+			       s.VerifyDateTime,
+			       s.[Version]
 		)
 		THEN UPDATE SET
             d.GeotabId = s.GeotabId,
@@ -6932,7 +7347,7 @@ BEGIN
             d.UserHosRuleSet = s.UserHosRuleSet,
 			d.VerifyDateTime = s.VerifyDateTime,
             d.[Version] = s.[Version],
-            d.RecordCreationTimeUtc = s.RecordCreationTimeUtc
+            d.RecordLastChangedUtc = s.RecordLastChangedUtc
 		WHEN NOT MATCHED BY TARGET THEN
 			-- Inserts new records AND records whose DateTime changed (deleted above).
 			INSERT (
@@ -6970,7 +7385,7 @@ BEGIN
 				UserHosRuleSet,
 				VerifyDateTime,
 				[Version],
-				RecordCreationTimeUtc
+				RecordLastChangedUtc
 			)
 			VALUES (
                 s.id,
@@ -7007,7 +7422,7 @@ BEGIN
 				s.UserHosRuleSet,
 				s.VerifyDateTime,
 				s.[Version],
-				s.RecordCreationTimeUtc
+				s.RecordLastChangedUtc
 			);
 
 		-- Clear staging table.
@@ -7208,18 +7623,29 @@ BEGIN
 		USING #TMP_DeduplicatedStagingData AS s
 		-- id is unique key and logical key for matching.
 		ON d.id = s.id
-		WHEN MATCHED AND (
-			ISNULL(d.GeotabId, '') <> ISNULL(s.GeotabId, '') OR
-			ISNULL(d.ActiveFrom, '1900-01-01') <> ISNULL(s.ActiveFrom, '1900-01-01') OR
-			ISNULL(d.ActiveTo, '1900-01-01') <> ISNULL(s.ActiveTo, '1900-01-01') OR
-			ISNULL(d.Commodity, '') <> ISNULL(s.Commodity, '') OR
+		WHEN MATCHED AND EXISTS (
+			-- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
 			-- DateTime not evaluated because movers were deleted.
-			ISNULL(d.DeviceId, -1) <> ISNULL(s.DeviceId, -1) OR
-			ISNULL(d.DocumentNumber, '') <> ISNULL(s.DocumentNumber, '') OR
-			ISNULL(d.DriverId, -1) <> ISNULL(s.DriverId, -1) OR
-			ISNULL(d.ShipperName, '') <> ISNULL(s.ShipperName, '') OR
-			ISNULL(d.[Version], -1) <> ISNULL(s.[Version], -1)
 			-- RecordLastChangedUtc not evaluated as it should never match.
+			SELECT d.GeotabId,
+			       d.ActiveFrom,
+			       d.ActiveTo,
+			       d.Commodity,
+			       d.DeviceId,
+			       d.DocumentNumber,
+			       d.DriverId,
+			       d.ShipperName,
+			       d.[Version]
+			EXCEPT
+			SELECT s.GeotabId,
+			       s.ActiveFrom,
+			       s.ActiveTo,
+			       s.Commodity,
+			       s.DeviceId,
+			       s.DocumentNumber,
+			       s.DriverId,
+			       s.ShipperName,
+			       s.[Version]
 		)
 		THEN UPDATE SET
             d.GeotabId = s.GeotabId,
@@ -7497,21 +7923,36 @@ BEGIN
     USING DeduplicatedStaging AS s
 	-- id is unique key and logical key for matching.
     ON d.id = s.id
-    WHEN MATCHED AND (
-        d.GeotabId <> s.GeotabId
-        OR d.ActiveFrom <> s.ActiveFrom
-        OR d.ActiveTo <> s.ActiveTo
-		OR ISNULL(d.CompanyGroups, '') <> ISNULL(s.CompanyGroups, '')
-		OR ISNULL(d.Designation, '') <> ISNULL(s.Designation, '')
-		OR ISNULL(d.EmployeeNo, '') <> ISNULL(s.EmployeeNo, '')
-		OR ISNULL(d.FirstName, '') <> ISNULL(s.FirstName, '')
-		OR ISNULL(d.HosRuleSet, '') <> ISNULL(s.HosRuleSet, '')
-        OR d.IsDriver <> s.IsDriver
-		OR ISNULL(d.LastAccessDate, '2000-01-01') <> ISNULL(s.LastAccessDate, '2000-01-01')
-		OR ISNULL(d.LastName, '') <> ISNULL(s.LastName, '')
-        OR d.Name <> s.Name
-        OR d.EntityStatus <> s.EntityStatus
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
         -- RecordLastChangedUtc not evaluated as it should never match.
+        SELECT d.GeotabId,
+               d.ActiveFrom,
+               d.ActiveTo,
+               d.CompanyGroups,
+               d.Designation,
+               d.EmployeeNo,
+               d.FirstName,
+               d.HosRuleSet,
+               d.IsDriver,
+               d.LastAccessDate,
+               d.LastName,
+               d.Name,
+               d.EntityStatus
+        EXCEPT
+        SELECT s.GeotabId,
+               s.ActiveFrom,
+               s.ActiveTo,
+               s.CompanyGroups,
+               s.Designation,
+               s.EmployeeNo,
+               s.FirstName,
+               s.HosRuleSet,
+               s.IsDriver,
+               s.LastAccessDate,
+               s.LastName,
+               s.Name,
+               s.EntityStatus
 	)
 	THEN UPDATE SET
         d.GeotabId = s.GeotabId,
@@ -7564,10 +8005,15 @@ BEGIN
             s.RecordLastChangedUtc
         );
 
-    -- If @SetEntityStatusDeletedForMissingUsers is 1 (true) set the EntityStatus to
-	-- 0 (Deleted) for any records in the Users2 table for which there is no corresponding
-	-- record with the same id in the stg_Users2 table.
-    IF @SetEntityStatusDeletedForMissingUsers = 1
+    -- If @SetEntityStatusDeletedForMissingUsers is 1 (true), set the EntityStatus to 0 (Deleted) for any
+    -- records in the Users2 table for which there is no corresponding record with the same id in the stg_Users2
+    -- table:
+    -- - only if stg_Users2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected;
+    -- - never the sentinel records (ids -1, -2 and -3), which no feed returns.
+    IF @SetEntityStatusDeletedForMissingUsers = 1 AND EXISTS (SELECT 1 FROM dbo.stg_Users2)
     BEGIN
         UPDATE d
         SET EntityStatus = 0,
@@ -7576,7 +8022,9 @@ BEGIN
         WHERE NOT EXISTS (
             SELECT 1 FROM dbo.stg_Users2 s
             WHERE s.id = d.id
-        );
+        )
+        AND d.EntityStatus <> 0
+        AND d.id NOT IN (-1, -2, -3);
     END;
 
     -- Clear staging table.
@@ -7621,24 +8069,42 @@ BEGIN
     MERGE INTO dbo.Devices2 AS d
     USING DeduplicatedStaging AS s
     ON d.id = s.id
-    WHEN MATCHED AND (
-        d.GeotabId <> s.GeotabId
-        OR ISNULL(d.ActiveFrom, '2000-01-01') <> ISNULL(s.ActiveFrom, '2000-01-01')
-        OR ISNULL(d.ActiveTo, '2000-01-01') <> ISNULL(s.ActiveTo, '2000-01-01')
-        OR ISNULL(d.Comment, '') <> ISNULL(s.Comment, '')
-        OR ISNULL(d.CustomProperties, '') <> ISNULL(s.CustomProperties, '')
-        OR d.DeviceType <> s.DeviceType
-        OR ISNULL(d.Groups, '') <> ISNULL(s.Groups, '')
-        OR ISNULL(d.LicensePlate, '') <> ISNULL(s.LicensePlate, '')
-        OR ISNULL(d.LicenseState, '') <> ISNULL(s.LicenseState, '')
-        OR d.Name <> s.Name
-        OR ISNULL(d.ProductId, -1) <> ISNULL(s.ProductId, -1)
-        OR ISNULL(d.SerialNumber, '') <> ISNULL(s.SerialNumber, '')
-        OR ISNULL(d.VIN, '') <> ISNULL(s.VIN, '')
-        OR d.EntityStatus <> s.EntityStatus
-        OR ISNULL(d.TmpTrailerGeotabId, '') <> ISNULL(s.TmpTrailerGeotabId, '')
-        OR ISNULL(d.TmpTrailerId, CAST('00000000-0000-0000-0000-000000000000' AS uniqueidentifier)) <> ISNULL(s.TmpTrailerId, CAST('00000000-0000-0000-0000-000000000000' AS uniqueidentifier))
+    WHEN MATCHED AND EXISTS (
+        -- The change test. EXCEPT compares the rows as IS DISTINCT FROM does: NULL equals NULL and differs from every value.
         -- RecordLastChangedUtc not evaluated as it should never match.
+        SELECT d.GeotabId,
+               d.ActiveFrom,
+               d.ActiveTo,
+               d.Comment,
+               d.CustomProperties,
+               d.DeviceType,
+               d.Groups,
+               d.LicensePlate,
+               d.LicenseState,
+               d.Name,
+               d.ProductId,
+               d.SerialNumber,
+               d.VIN,
+               d.EntityStatus,
+               d.TmpTrailerGeotabId,
+               d.TmpTrailerId
+        EXCEPT
+        SELECT s.GeotabId,
+               s.ActiveFrom,
+               s.ActiveTo,
+               s.Comment,
+               s.CustomProperties,
+               s.DeviceType,
+               s.Groups,
+               s.LicensePlate,
+               s.LicenseState,
+               s.Name,
+               s.ProductId,
+               s.SerialNumber,
+               s.VIN,
+               s.EntityStatus,
+               s.TmpTrailerGeotabId,
+               s.TmpTrailerId
     )
     THEN UPDATE SET
         d.GeotabId = s.GeotabId,
@@ -7670,7 +8136,15 @@ BEGIN
             s.EntityStatus, s.TmpTrailerGeotabId, s.TmpTrailerId, s.RecordLastChangedUtc
         );
 
-    IF @SetEntityStatusDeletedForMissingDevices = 1
+    -- If @SetEntityStatusDeletedForMissingDevices is 1 (true), set the EntityStatus to 0 (Deleted) for any
+    -- records in the Devices2 table for which there is no corresponding record with the same id in the
+    -- stg_Devices2 table:
+    -- - only if stg_Devices2 holds rows: a merge repeated after one that already ran (a commit retried because
+    --   its outcome was unknown) finds nothing staged, and would otherwise mark every record deleted;
+    -- - only records not already deleted, so that a deleted record's RecordLastChangedUtc is when its deletion
+    --   was detected;
+    -- - never the sentinel record (id -1), which no feed returns.
+    IF @SetEntityStatusDeletedForMissingDevices = 1 AND EXISTS (SELECT 1 FROM dbo.stg_Devices2)
     BEGIN
         UPDATE d
         SET EntityStatus = 0,
@@ -7678,7 +8152,9 @@ BEGIN
         FROM dbo.Devices2 d
         WHERE NOT EXISTS (
             SELECT 1 FROM dbo.stg_Devices2 s WHERE s.id = d.id
-        );
+        )
+        AND d.EntityStatus <> 0
+        AND d.id <> -1;
     END;
 
     TRUNCATE TABLE dbo.stg_Devices2;
@@ -7726,56 +8202,114 @@ BEGIN
 
     -- De-duplicate staging table by selecting the latest record per natural key (DeviceId + Start).
 	-- Note that RecordLastChangedUtc is set in the order in which results are retrieved via GetFeed.
+	-- Of two staged records with the same RecordLastChangedUtc, the one staged later (higher id)
+	-- is kept: staging rows are written in feed order.
     WITH DeduplicatedStaging AS (
-        SELECT *
+        SELECT *,
+            -- EntityStatus is derived from DeletedDateTime, not taken from staging: 0 (Deleted) when the trip
+            -- has been deleted in MyGeotab, otherwise 1 (Active).
+            CASE WHEN DeletedDateTime IS NULL THEN 1 ELSE 0 END AS DerivedEntityStatus
         FROM (
             SELECT *,
-                ROW_NUMBER() OVER (PARTITION BY DeviceId, [Start] ORDER BY RecordLastChangedUtc DESC) AS rownum
+                ROW_NUMBER() OVER (PARTITION BY DeviceId, [Start] ORDER BY RecordLastChangedUtc DESC, id DESC) AS rownum
             FROM dbo.stg_Trips2
         ) AS sub
         WHERE rownum = 1
+    ),
+    -- One Trips2 row per staged Trip is the target: the row that already has the derived
+    -- EntityStatus or, if none has, the Trip's newest row. The unique key allows one row per
+    -- DeviceId + Start + EntityStatus, so a Trip with two rows (possible after a hand-made
+    -- change) never has two rows updated or a status that another row has. With no stored
+    -- row, TargetId is NULL and the Trip is inserted.
+    StagingWithTarget AS (
+        SELECT s.*, t.id AS TargetId
+        FROM DeduplicatedStaging AS s
+        OUTER APPLY (
+            SELECT TOP (1) d.id
+            FROM dbo.Trips2 AS d
+            WHERE d.DeviceId = s.DeviceId
+                AND d.[Start] = s.[Start]
+            ORDER BY CASE WHEN d.EntityStatus = s.DerivedEntityStatus THEN 0 ELSE 1 END, d.id DESC
+        ) AS t
     )
 
 	-- Perform upsert.
     MERGE dbo.Trips2 AS d
-    USING DeduplicatedStaging AS s
-	-- id is unique key, but DeviceId + Start is the logical key for matching.
+    USING StagingWithTarget AS s
+	-- DeviceId + Start is the logical key for matching; id picks the one target row.
     ON d.DeviceId = s.DeviceId
        AND d.[Start] = s.[Start]
-	WHEN MATCHED AND (
+       AND d.id = s.TargetId
+	WHEN MATCHED AND EXISTS (
+		-- The change test. EXCEPT compares the two rows as IS DISTINCT FROM does (IS DISTINCT FROM
+		-- itself needs SQL Server 2022; EXCEPT works on 2019): two NULLs are equal and NULL differs from every value. Comparing
+		-- ISNULL(column, sentinel) instead missed a change between NULL and the sentinel, which
+		-- can be a real value: -1 is the NoUser DriverId, 0 is false.
 		-- id is database-generated on insert.
-		-- GeotabId excluded because it is NOT a unique identifier for a Trip and each update
-		-- for a Trip will have a different GeotabId.
-		ISNULL(d.AfterHoursDistance, -1.0) <> ISNULL(s.AfterHoursDistance, -1.0)
-		OR ISNULL(d.AfterHoursDrivingDurationTicks, -1) <> ISNULL(s.AfterHoursDrivingDurationTicks, -1)
-		OR ISNULL(d.AfterHoursEnd, 0) <> ISNULL(s.AfterHoursEnd, 0)
-		OR ISNULL(d.AfterHoursStart, 0) <> ISNULL(s.AfterHoursStart, 0)
-		OR ISNULL(d.AfterHoursStopDurationTicks, -1) <> ISNULL(s.AfterHoursStopDurationTicks, -1)
-		OR ISNULL(d.AverageSpeed, -1.0) <> ISNULL(s.AverageSpeed, -1.0)
-		OR ISNULL(d.DeletedDateTime, '2000-01-01') <> ISNULL(s.DeletedDateTime, '2000-01-01')
-		OR d.Distance <> s.Distance
-		OR ISNULL(d.DriverId, -1) <> ISNULL(s.DriverId, -1)
-		OR d.DrivingDurationTicks <> s.DrivingDurationTicks
-		OR ISNULL(d.EngineHours, -1.0) <> ISNULL(s.EngineHours, -1.0)
-		OR ISNULL(d.IdlingDurationTicks, -1) <> ISNULL(s.IdlingDurationTicks, -1)
-		OR ISNULL(d.MaximumSpeed, -1.0) <> ISNULL(s.MaximumSpeed, -1.0)
-		OR d.NextTripStart <> s.NextTripStart
-		OR ISNULL(d.Odometer, -1.0) <> ISNULL(s.Odometer, -1.0)
-		OR ISNULL(d.SpeedRange1, -1) <> ISNULL(s.SpeedRange1, -1)
-		OR ISNULL(d.SpeedRange1DurationTicks, -1) <> ISNULL(s.SpeedRange1DurationTicks, -1)
-		OR ISNULL(d.SpeedRange2, -1) <> ISNULL(s.SpeedRange2, -1)
-		OR ISNULL(d.SpeedRange2DurationTicks, -1) <> ISNULL(s.SpeedRange2DurationTicks, -1)
-		OR ISNULL(d.SpeedRange3, -1) <> ISNULL(s.SpeedRange3, -1)
-		OR ISNULL(d.SpeedRange3DurationTicks, -1) <> ISNULL(s.SpeedRange3DurationTicks, -1)
-		OR d.[Stop] <> s.[Stop]
-		OR d.StopDurationTicks <> s.StopDurationTicks
-		OR ISNULL(d.StopPointX, -1.0) <> ISNULL(s.StopPointX, -1.0)
-		OR ISNULL(d.StopPointY, -1.0) <> ISNULL(s.StopPointY, -1.0)
-		OR ISNULL(d.WorkDistance, -1.0) <> ISNULL(s.WorkDistance, -1.0)
-		OR ISNULL(d.WorkDrivingDurationTicks, -1) <> ISNULL(s.WorkDrivingDurationTicks, -1)
-		OR ISNULL(d.WorkStopDurationTicks, -1) <> ISNULL(s.WorkStopDurationTicks, -1)
-		OR d.EntityStatus <> s.EntityStatus
+		-- GeotabId is included: it is NOT a unique identifier for a Trip, as each version of a
+		-- Trip that MyGeotab sends has a different GeotabId, and the row keeps the latest one.
 		-- RecordLastChangedUtc not evaluated as it should never match.
+		SELECT d.AfterHoursDistance,
+		       d.AfterHoursDrivingDurationTicks,
+		       d.AfterHoursEnd,
+		       d.AfterHoursStart,
+		       d.AfterHoursStopDurationTicks,
+		       d.AverageSpeed,
+		       d.DeletedDateTime,
+		       d.Distance,
+		       d.DriverId,
+		       d.DrivingDurationTicks,
+		       d.EngineHours,
+		       d.GeotabId,
+		       d.IdlingDurationTicks,
+		       d.MaximumSpeed,
+		       d.NextTripStart,
+		       d.Odometer,
+		       d.SpeedRange1,
+		       d.SpeedRange1DurationTicks,
+		       d.SpeedRange2,
+		       d.SpeedRange2DurationTicks,
+		       d.SpeedRange3,
+		       d.SpeedRange3DurationTicks,
+		       d.[Stop],
+		       d.StopDurationTicks,
+		       d.StopPointX,
+		       d.StopPointY,
+		       d.WorkDistance,
+		       d.WorkDrivingDurationTicks,
+		       d.WorkStopDurationTicks,
+		       d.EntityStatus
+		EXCEPT
+		SELECT s.AfterHoursDistance,
+		       s.AfterHoursDrivingDurationTicks,
+		       s.AfterHoursEnd,
+		       s.AfterHoursStart,
+		       s.AfterHoursStopDurationTicks,
+		       s.AverageSpeed,
+		       s.DeletedDateTime,
+		       s.Distance,
+		       s.DriverId,
+		       s.DrivingDurationTicks,
+		       s.EngineHours,
+		       s.GeotabId,
+		       s.IdlingDurationTicks,
+		       s.MaximumSpeed,
+		       s.NextTripStart,
+		       s.Odometer,
+		       s.SpeedRange1,
+		       s.SpeedRange1DurationTicks,
+		       s.SpeedRange2,
+		       s.SpeedRange2DurationTicks,
+		       s.SpeedRange3,
+		       s.SpeedRange3DurationTicks,
+		       s.[Stop],
+		       s.StopDurationTicks,
+		       s.StopPointX,
+		       s.StopPointY,
+		       s.WorkDistance,
+		       s.WorkDrivingDurationTicks,
+		       s.WorkStopDurationTicks,
+		       s.DerivedEntityStatus
 	)
 	THEN UPDATE SET
 		-- GeotabId gets updated to that of the latest update for the subject Trip.
@@ -7808,7 +8342,7 @@ BEGIN
 		d.WorkDistance = s.WorkDistance,
 		d.WorkDrivingDurationTicks = s.WorkDrivingDurationTicks,
 		d.WorkStopDurationTicks = s.WorkStopDurationTicks,
-		d.EntityStatus = s.EntityStatus,
+		d.EntityStatus = s.DerivedEntityStatus,
 		d.RecordLastChangedUtc = s.RecordLastChangedUtc
     WHEN NOT MATCHED THEN
         INSERT (
@@ -7878,7 +8412,7 @@ BEGIN
             s.WorkDistance,
             s.WorkDrivingDurationTicks,
             s.WorkStopDurationTicks,
-            s.EntityStatus,
+            s.DerivedEntityStatus,
             s.RecordLastChangedUtc
         );
 
@@ -7951,9 +8485,82 @@ GO
 
 
 
+/*** [START] Version 5.3.0.0 Updates ***/
+-- Two columns and two indexes are renamed in this version, in place above:
+-- RecordCreationTimeUtc becomes RecordLastChangedUtc on DutyStatusLogs2 and
+-- stg_DutyStatusLogs2, and so do their IX_..._RecordCreationTimeUtc indexes.
+-- The merge always overwrote the column on update, so it already held the time
+-- of each row's last change; spMerge_stg_DutyStatusLogs2 uses the new name.
+-- Three indexes are added: IX_DiagnosticIds2_GeotabId on DiagnosticIds2 (GeotabId) and
+-- the unique UI_FuelAndEnergyUsed2_Id on FuelAndEnergyUsed2 (id), each with its table's
+-- other indexes above (every other partitioned table with a merge already had an index on
+-- id; with it, spMerge_stg_FuelAndEnergyUsed2 no longer reads the whole table to find a
+-- record by id), and IX_ExceptionEvents2_RuleGeotabId_Filtered, below. One table is
+-- added: ExceptionEvents2PendingRules. Also in
+-- place above, in each procedure's last definition: the soft delete of the seven
+-- reference-table merges (spMerge_stg_Devices2, spMerge_stg_Users2,
+-- spMerge_stg_Zones2, spMerge_stg_ZoneTypes2, spMerge_stg_Groups2,
+-- spMerge_stg_Rules2 and spMerge_stg_Diagnostics2) runs only when its staging
+-- table holds rows, leaves rows already deleted alone, and never marks the
+-- sentinel rows deleted. And spMerge_stg_DVIRLogs2 and spMerge_stg_DVIRDefects2
+-- stamp the defects and remarks they re-attach under a moved log or defect with
+-- the staged parent's RecordLastChangedUtc, rather than keeping their old stamps.
+-- spMerge_stg_Trips2 sets EntityStatus from DeletedDateTime, treats a change of
+-- GeotabId alone as a change, updates one row per trip when a trip is stored twice
+-- (the row with the derived EntityStatus, otherwise the newest), and of two staged
+-- records with the same RecordLastChangedUtc keeps the one staged later. Its
+-- change test sees a change of a nullable column between NULL and a value,
+-- whatever the value; comparing ISNULL(column, sentinel) missed a change between
+-- NULL and the sentinel (-1, the NoUser DriverId; 0, false). So does the change
+-- test of every other merge procedure above (the seven reference-table merges,
+-- the three DVIR merges, the six other movers, spMerge_stg_DeviceStatusInfo2 and
+-- spMerge_stg_DutyStatusAvailabilities2), each of which compared
+-- ISNULL(column, sentinel) too.
+-- spMerge_stg_DriverChanges2 deletes from DriverChanges2 the old version of a
+-- driver change whose DateTime changed; it deleted from ChargeEvents2, so the old
+-- version stayed and a change of DateTime alone was lost.
+-- spStatusData2WithLagLeadLongLatBatch and spFaultData2WithLagLeadLongLatBatch read only
+-- what each batch needs: each batch record's neighbouring log records, each device's first
+-- and last log record, and the PRIMARY partition's latest DateTime are found by seeks
+-- rather than by reading every device's log records in the batch's time range or every
+-- record by partition; the records they return are unchanged, and each now also carries
+-- DeviceLogRecords2MinDateTime and DeviceLogRecords2MaxDateTime, as PostgreSQL's
+-- functions return them.
+-- vwStatsForLevel1DBMaintenance reads each statistics object's modification counter
+-- through the new function fnStatsForLevel1DBMaintenance, one sys.dm_db_stats_properties
+-- call per statement, so reading it no longer holds memory that grows with the number of
+-- partitions times statistics objects; both are in place above.
+-- Both also leave out the tables whose names begin with stg_ (the staging tables), which
+-- each merge empties, so Level 1 maintenance no longer updates their statistics; and so
+-- does vwStatsForLevel2DBMaintenance, also above, so Level 2 no longer rebuilds or
+-- reorganizes their indexes. That view also leaves out XML and spatial indexes, and
+-- indexes other than columnstore indexes that don't allow page locks, which Level 2
+-- can't rebuild or reorganize one partition at a time, or can't reorganize.
+-- MSSQL_5.3.0.0_Upgrade.sql applies the same changes to an existing database, and
+-- makes active again any sentinel row an earlier version marked deleted.
+-- ExceptionEvents2 keeps each event's rule GeotabId in the new column RuleGeotabId,
+-- and spMerge_stg_ExceptionEvents2 writes it. An event merged before its rule reaches
+-- Rules2 is saved with a null RuleId; the merge records its rule in the new table
+-- ExceptionEvents2PendingRules, and the new procedure spResolveExceptionEvents2RuleIds,
+-- which the adapter runs after each merge, fills in the RuleId once the rule is in
+-- Rules2 - all in place above. The filtered index that procedure reads is created here,
+-- after version 3.12.0.0 made RuleId, which its filter names, nullable.
+SET ANSI_PADDING ON
+GO
+CREATE NONCLUSTERED INDEX [IX_ExceptionEvents2_RuleGeotabId_Filtered] ON [dbo].[ExceptionEvents2]
+(
+	[RuleGeotabId] ASC
+)
+WHERE ([RuleId] IS NULL AND [RuleGeotabId] IS NOT NULL)
+WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [DateTimePartitionScheme_MyGeotabApiAdapter]([ActiveFrom])
+GO
+/*** [END] Version 5.3.0.0 Updates ***/
+
+
+
 /*** [START] Database Version Update ***/
 -- Insert a record into the MiddlewareVersionInfo2 table to reflect the current
 -- database version.
 INSERT INTO [dbo].[MiddlewareVersionInfo2] ([DatabaseVersion], [RecordCreationTimeUtc])
-VALUES ('5.2.0.0', GETUTCDATE());
+VALUES ('5.3.0.0', GETUTCDATE());
 /*** [END] Database Version Update ***/

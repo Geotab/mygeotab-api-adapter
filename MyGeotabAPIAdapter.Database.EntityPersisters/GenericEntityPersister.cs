@@ -12,7 +12,9 @@ using Polly;
 using Polly.Wrap;
 using System;
 using System.Collections.Generic;
+using System.Data.Common;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -63,21 +65,8 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             // Format table name for schema-qualified names
             var formattedTableName = SqlMapperExtensions.FormatTableNameForSql(destinationTableName, "npgsqlconnection");
             var tempTableName = $"_MyGeotabAPIAdapter_BulkDelete_{destinationTableName.Replace(".", "_")}";
-            NpgsqlConnection? npgSqlConnection = null;
-            NpgsqlTransaction? npgSqlTransaction = null;
             string sql = "";
             var deletedRecordCount = 0;
-
-            // Obtain a database connection and transaction or a standalone database connection.
-            if (useStandaloneDbConnection == false)
-            {
-                npgSqlConnection = pgContext.GetNpgsqlConnection();
-                npgSqlTransaction = pgContext.GetNpgsqlTransaction();
-            }
-            else
-            {
-                npgSqlConnection = await pgContext.GetStandaloneNpgsqlConnectionAsync();
-            }
 
             // Setup command timeout and retry policies.
             if (bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap == null)
@@ -86,22 +75,18 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             }
 
             // Create a temporary table with just the key field.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task CreateTempTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"CREATE TEMP TABLE \"{tempTableName}\" AS SELECT \"{EntityIdFieldName}\" FROM {formattedTableName} WHERE FALSE;";
                 _ = await npgSqlConnection.ExecuteAsync(sql, null, npgSqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Write records to be deleted into the temporary table.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task WriteToTempTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
+#pragma warning disable VSTHRD103 // This COPY writes synchronously on purpose, like BeginBinaryImport, StartRow and Complete: WriteAsync per value would add a state machine to every column of the bulk-insert path.
                 using var writer = npgSqlConnection.BeginBinaryImport($"COPY \"{tempTableName}\" (\"{EntityIdFieldName}\") FROM STDIN (FORMAT BINARY)");
+                writer.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
                 foreach (var entity in entitiesToDelete)
                 {
                     writer.StartRow();
@@ -109,33 +94,34 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
                     writer.Write(entityIdValue);
                 }
                 writer.Complete();
-            }, new Context());
+#pragma warning restore VSTHRD103
+            }
 
             // Perform the actual deletion of records from the destination table.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task DeleteFromDestinationTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"DELETE FROM {formattedTableName} D USING \"{tempTableName}\" T WHERE T.\"{EntityIdFieldName}\" = D.\"{EntityIdFieldName}\";";
                 deletedRecordCount = await npgSqlConnection.ExecuteAsync(sql, null, npgSqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Drop the temporary table.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task DropTempTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"DROP TABLE \"{tempTableName}\";";
                 _ = await npgSqlConnection.ExecuteAsync(sql, null, npgSqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
-            // Close the connection if it's a standalone database connection.
-            if (useStandaloneDbConnection == true)
+            if (useStandaloneDbConnection == false)
             {
-                await npgSqlConnection.CloseAsync();
-                npgSqlConnection.Dispose();
+                // Obtain the unit of work's database connection and transaction, and run each step in an execution of its own of the command timeout and retry policy wrap.
+                var npgSqlConnection = pgContext.GetNpgsqlConnection();
+                var npgSqlTransaction = pgContext.GetNpgsqlTransaction();
+                await ExecuteEachStepAsync<NpgsqlConnection, NpgsqlTransaction>(bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, npgSqlConnection, npgSqlTransaction, [CreateTempTableAsync, WriteToTempTableAsync, DeleteFromDestinationTableAsync, DropTempTableAsync]);
+            }
+            else
+            {
+                // Run all of the steps in each attempt, on a standalone database connection of the attempt's own and in a transaction of its own. A timeout can break the connection it happened on (a COPY's does), so a retry has to open a new one, and the temporary table lives in the session of the attempt that created it, so the whole sequence has to run again. The transaction rolls back whatever an attempt that fails did, so the next attempt finds every record it has to delete.
+                await ExecuteStepsOnStandaloneConnectionAsync<NpgsqlConnection, NpgsqlTransaction>(bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, pgContext.GetStandaloneNpgsqlConnectionAsync, true, () => deletedRecordCount = 0, [CreateTempTableAsync, WriteToTempTableAsync, DeleteFromDestinationTableAsync, DropTempTableAsync]);
             }
 
             // Verify that all records were deleted or throw an exception.
@@ -159,21 +145,8 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             var formattedTableName = SqlMapperExtensions.FormatTableNameForSql(destinationTableName, "sqlconnection");
             var tempTableName = $"#_MyGeotabAPIAdapter_BulkDelete_{destinationTableName.Replace(".", "_")}";
             var clusteredIndexName = $"IX_{tempTableName}";
-            SqlConnection? sqlConnection = null;
-            SqlTransaction? sqlTransaction = null;
             string sql = "";
             var deletedRecordCount = 0;
-
-            // Obtain a database connection and transaction or a standalone database connection.
-            if (useStandaloneDbConnection == false)
-            {
-                sqlConnection = sqlContext.GetSqlConnection();
-                sqlTransaction = sqlContext.GetSqlTransaction();
-            }
-            else
-            {
-                sqlConnection = await sqlContext.GetStandaloneSqlConnectionAsync();
-            }
 
             // Setup command timeout and retry policies.
             if (bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap == null)
@@ -182,21 +155,15 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             }
 
             // Create a temporary table.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task CreateTempTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"SELECT [{EntityIdFieldName}] INTO [{tempTableName}] FROM {formattedTableName} WHERE (1 = 0);";
                 _ = await sqlConnection.ExecuteAsync(sql, null, sqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Write records to be deleted into the temporary table using SqlBulkCopy.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task WriteToTempTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 using var sqlBulkCopy = new SqlBulkCopy(sqlConnection, SqlBulkCopyOptions.KeepIdentity, sqlTransaction);
                 sqlBulkCopy.DestinationTableName = tempTableName;
                 sqlBulkCopy.BatchSize = BulkOperationBatchSize;
@@ -205,43 +172,40 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
                 var insertableProperties = new string[] { EntityIdFieldName };
                 using var reader = ObjectReader.Create(entitiesToDelete, insertableProperties);
                 await sqlBulkCopy.WriteToServerAsync(reader);
-            }, new Context());
+            }
 
             // Create a clustered index on the temporary table.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task CreateIndexAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"CREATE CLUSTERED INDEX [{clusteredIndexName}] ON [{tempTableName}] ( [{EntityIdFieldName}] ASC );";
                 _ = await sqlConnection.ExecuteAsync(sql, null, sqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Perform the actual deletion of records from the destination table.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task DeleteFromDestinationTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"DELETE D FROM {formattedTableName} D INNER JOIN [{tempTableName}] T ON (T.[{EntityIdFieldName}] = D.[{EntityIdFieldName}]);";
                 deletedRecordCount = await sqlConnection.ExecuteAsync(sql, null, sqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Drop the temporary table.
-            await bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task DropTempTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"DROP TABLE [{tempTableName}];";
                 _ = await sqlConnection.ExecuteAsync(sql, null, sqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
-            // Close the connection if it's a standalone database connection.
-            if (useStandaloneDbConnection == true)
+            if (useStandaloneDbConnection == false)
             {
-                await sqlConnection.CloseAsync();
-                sqlConnection.Dispose();
+                // Obtain the unit of work's database connection and transaction, and run each step in an execution of its own of the command timeout and retry policy wrap.
+                var sqlConnection = sqlContext.GetSqlConnection();
+                var sqlTransaction = sqlContext.GetSqlTransaction();
+                await ExecuteEachStepAsync<SqlConnection, SqlTransaction>(bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, sqlConnection, sqlTransaction, [CreateTempTableAsync, WriteToTempTableAsync, CreateIndexAsync, DeleteFromDestinationTableAsync, DropTempTableAsync]);
+            }
+            else
+            {
+                // Run all of the steps in each attempt, on a standalone database connection of the attempt's own and in a transaction of its own. A timeout can break the connection it happened on, so a retry has to open a new one, and the temporary table lives in the session of the attempt that created it, so the whole sequence has to run again. The transaction rolls back whatever an attempt that fails did, so the next attempt finds every record it has to delete.
+                await ExecuteStepsOnStandaloneConnectionAsync<SqlConnection, SqlTransaction>(bulkDeleteAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, sqlContext.GetStandaloneSqlConnectionAsync, true, () => deletedRecordCount = 0, [CreateTempTableAsync, WriteToTempTableAsync, CreateIndexAsync, DeleteFromDestinationTableAsync, DropTempTableAsync]);
             }
 
             // Verify that all records were deleted or throw an exception.
@@ -264,74 +228,65 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             // Format table name for schema-qualified names
             var formattedTableName = SqlMapperExtensions.FormatTableNameForSql(destinationTableName, "npgsqlconnection");
             var insertableProperties = PropertyHelper.GetInsertablePropertyNames(typeof(T));
-            NpgsqlConnection? npgSqlConnection;
 
-            // Obtain a database connection or a standalone database connection. Acquired once outside the retry policy so that a retry cannot leak a previously-opened standalone connection.
-            if (useStandaloneDbConnection == false)
+            // Setup a database command timeout and retry policy wrap.
+            if (bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap == null)
             {
-                npgSqlConnection = pgContext.GetNpgsqlConnection();
-            }
-            else
-            {
-                npgSqlConnection = await pgContext.GetStandaloneNpgsqlConnectionAsync();
+                bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap = DatabaseResilienceHelper.CreateAsyncPolicyWrapForDatabaseCommandTimeoutAndRetry<Exception>(pgContext.TimeoutSecondsForDatabaseTasks, MaxRetries, logger);
             }
 
-            try
+            // Write the records into the destination table.
+            async Task WriteToDestinationTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                // Setup a database command timeout and retry policy wrap.
-                if (bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap == null)
+#pragma warning disable VSTHRD103 // This COPY writes synchronously on purpose, like BeginBinaryImport, StartRow and Complete: WriteAsync per value would add a state machine to every column of the bulk-insert path.
+                using var writer = npgSqlConnection.BeginBinaryImport($"COPY {formattedTableName} ({string.Join(", ", insertableProperties.Select(p => $"\"{p}\""))}) FROM STDIN (FORMAT BINARY)");
+                writer.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
+                foreach (var entity in entitiesToInsert)
                 {
-                    bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap = DatabaseResilienceHelper.CreateAsyncPolicyWrapForDatabaseCommandTimeoutAndRetry<Exception>(pgContext.TimeoutSecondsForDatabaseTasks, MaxRetries, logger);
-                }
-                await bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
-                {
-                    var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                    var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
-                    using var writer = npgSqlConnection.BeginBinaryImport($"COPY {formattedTableName} ({string.Join(", ", insertableProperties.Select(p => $"\"{p}\""))}) FROM STDIN (FORMAT BINARY)");
-                    foreach (var entity in entitiesToInsert)
+                    writer.StartRow();
+                    foreach (var insertableProperty in insertableProperties)
                     {
-                        writer.StartRow();
-                        foreach (var insertableProperty in insertableProperties)
+                        var propertyValue = entity.GetType().GetProperty(insertableProperty)?.GetValue(entity);
+                        if (propertyValue != null)
                         {
-                            var propertyValue = entity.GetType().GetProperty(insertableProperty)?.GetValue(entity);
-                            if (propertyValue != null)
+                            if (propertyValue is DateTime dateTimeValue)
                             {
-                                if (propertyValue is DateTime dateTimeValue)
+                                if (dateTimeValue.Kind == DateTimeKind.Unspecified)
                                 {
-                                    if (dateTimeValue.Kind == DateTimeKind.Unspecified)
-                                    {
-                                        // Convert DateTimeKind.Unspecified to DateTimeKind.Utc
-                                        dateTimeValue = DateTime.SpecifyKind(dateTimeValue, DateTimeKind.Utc);
-                                    }
+                                    // Convert DateTimeKind.Unspecified to DateTimeKind.Utc
+                                    dateTimeValue = DateTime.SpecifyKind(dateTimeValue, DateTimeKind.Utc);
+                                }
 
-                                    // Specify NpgsqlDbType as TimestampTz to ensure correct mapping
-                                    writer.Write(dateTimeValue, NpgsqlDbType.TimestampTz);
-                                }
-                                else
-                                {
-                                    // For properties of other types, use the GetNpgsqlDbType method.
-                                    var npgDbType = GetNpgsqlDbType(propertyValue.GetType());
-                                    writer.Write(propertyValue, npgDbType);
-                                }
+                                // Specify NpgsqlDbType as TimestampTz to ensure correct mapping
+                                writer.Write(dateTimeValue, NpgsqlDbType.TimestampTz);
                             }
                             else
                             {
-                                writer.WriteNull();
+                                // For properties of other types, use the GetNpgsqlDbType method.
+                                var npgDbType = GetNpgsqlDbType(propertyValue.GetType());
+                                writer.Write(propertyValue, npgDbType);
                             }
                         }
+                        else
+                        {
+                            writer.WriteNull();
+                        }
                     }
-                    writer.Complete();
-                }, new Context());
-            }
-            finally
-            {
-                // Close the connection if it's a standalone database connection.
-                if (useStandaloneDbConnection == true)
-                {
-                    await npgSqlConnection.CloseAsync();
-                    await npgSqlConnection.DisposeAsync();
                 }
+                writer.Complete();
+#pragma warning restore VSTHRD103
+            }
+
+            if (useStandaloneDbConnection == false)
+            {
+                // Obtain the unit of work's database connection, and run the step in an execution of the command timeout and retry policy wrap. The COPY runs in the unit of work's transaction, which is the connection's.
+                var npgSqlConnection = pgContext.GetNpgsqlConnection();
+                await ExecuteEachStepAsync<NpgsqlConnection, NpgsqlTransaction>(bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, npgSqlConnection, null, [WriteToDestinationTableAsync]);
+            }
+            else
+            {
+                // Run the COPY in each attempt on a standalone database connection of the attempt's own and in a transaction of its own. A COPY that times out breaks its connection, so a retry has to open a new one. The server doesn't stop a COPY that the client gave up on, and without a transaction it could still commit the attempt's records; in the transaction, nothing commits without the attempt's own commit, so a retry never runs into records that an attempt that failed inserted.
+                await ExecuteStepsOnStandaloneConnectionAsync<NpgsqlConnection, NpgsqlTransaction>(bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, pgContext.GetStandaloneNpgsqlConnectionAsync, true, null, [WriteToDestinationTableAsync]);
             }
         }
 
@@ -347,53 +302,40 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
         {
             // Format table name for schema-qualified names
             var formattedTableName = SqlMapperExtensions.FormatTableNameForSql(destinationTableName, "sqlconnection");
-            SqlConnection? sqlConnection;
-            SqlTransaction? sqlTransaction = null;
 
-            // Obtain a database connection and transaction or a standalone database connection. Acquired once outside the retry policy so that a retry cannot leak a previously-opened standalone connection.
+            // Setup a database command timeout and retry policy wrap.
+            if (bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap == null)
+            {
+                bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap = DatabaseResilienceHelper.CreateAsyncPolicyWrapForDatabaseCommandTimeoutAndRetry<Exception>(sqlContext.TimeoutSecondsForDatabaseTasks, MaxRetries, logger);
+            }
+
+            // Write the records into the destination table using SqlBulkCopy.
+            async Task WriteToDestinationTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
+            {
+                using var sqlBulkCopy = new SqlBulkCopy(sqlConnection, SqlBulkCopyOptions.Default, sqlTransaction);
+                sqlBulkCopy.DestinationTableName = formattedTableName;
+                sqlBulkCopy.BatchSize = BulkOperationBatchSize;
+                sqlBulkCopy.BulkCopyTimeout = timeoutSeconds;
+                var insertableProperties = PropertyHelper.GetInsertablePropertyNames(typeof(T));
+                foreach (var insertableProperty in insertableProperties)
+                {
+                    sqlBulkCopy.ColumnMappings.Add(insertableProperty, insertableProperty);
+                }
+                using var reader = ObjectReader.Create(entitiesToInsert, insertableProperties);
+                await sqlBulkCopy.WriteToServerAsync(reader);
+            }
+
             if (useStandaloneDbConnection == false)
             {
-                sqlConnection = sqlContext.GetSqlConnection();
-                sqlTransaction = sqlContext.GetSqlTransaction();
+                // Obtain the unit of work's database connection and transaction, and run the step in an execution of the command timeout and retry policy wrap.
+                var sqlConnection = sqlContext.GetSqlConnection();
+                var sqlTransaction = sqlContext.GetSqlTransaction();
+                await ExecuteEachStepAsync<SqlConnection, SqlTransaction>(bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, sqlConnection, sqlTransaction, [WriteToDestinationTableAsync]);
             }
             else
             {
-                sqlConnection = await sqlContext.GetStandaloneSqlConnectionAsync();
-            }
-
-            try
-            {
-                // Setup a database command timeout and retry policy wrap.
-                if (bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap == null)
-                {
-                    bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap = DatabaseResilienceHelper.CreateAsyncPolicyWrapForDatabaseCommandTimeoutAndRetry<Exception>(sqlContext.TimeoutSecondsForDatabaseTasks, MaxRetries, logger);
-                }
-                await bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
-                {
-                    var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                    var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
-                    using var sqlBulkCopy = new SqlBulkCopy(sqlConnection, SqlBulkCopyOptions.Default, sqlTransaction);
-                    sqlBulkCopy.DestinationTableName = formattedTableName;
-                    sqlBulkCopy.BatchSize = BulkOperationBatchSize;
-                    sqlBulkCopy.BulkCopyTimeout = timeoutSeconds;
-                    var insertableProperties = PropertyHelper.GetInsertablePropertyNames(typeof(T));
-                    foreach (var insertableProperty in insertableProperties)
-                    {
-                        sqlBulkCopy.ColumnMappings.Add(insertableProperty, insertableProperty);
-                    }
-                    using var reader = ObjectReader.Create(entitiesToInsert, insertableProperties);
-                    await sqlBulkCopy.WriteToServerAsync(reader);
-                }, new Context());
-            }
-            finally
-            {
-                // Close the connection if it's a standalone database connection.
-                if (useStandaloneDbConnection == true)
-                {
-                    await sqlConnection.CloseAsync();
-                    await sqlConnection.DisposeAsync();
-                }
+                // Run the bulk copy in each attempt on a standalone database connection of the attempt's own and in a transaction of its own. A timeout can break the connection it happened on, so a retry has to open a new one. Without a transaction, SqlBulkCopy commits each batch as it goes; in the transaction, nothing commits without the attempt's own commit, so a retry never runs into records that an attempt that failed inserted.
+                await ExecuteStepsOnStandaloneConnectionAsync<SqlConnection, SqlTransaction>(bulkInsertAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, sqlContext.GetStandaloneSqlConnectionAsync, true, null, [WriteToDestinationTableAsync]);
             }
         }
 
@@ -412,21 +354,8 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             var formattedTableName = SqlMapperExtensions.FormatTableNameForSql(destinationTableName, "npgsqlconnection");
             var tempTableName = $"temp_{destinationTableName.Replace(".", "_")}";
             var indexName = $"ix_{tempTableName}";
-            NpgsqlConnection? npgSqlConnection = null;
-            NpgsqlTransaction? npgSqlTransaction = null;
             string sql = "";
             var updatedRecordCount = 0;
-
-            // Obtain a database connection and transaction or a standalone database connection.
-            if (useStandaloneDbConnection == false)
-            {
-                npgSqlConnection = pgContext.GetNpgsqlConnection();
-                npgSqlTransaction = pgContext.GetNpgsqlTransaction();
-            }
-            else
-            {
-                npgSqlConnection = await pgContext.GetStandaloneNpgsqlConnectionAsync();
-            }
 
             // Setup command timeout and retry policies.
             if (bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap == null)
@@ -474,22 +403,25 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             sqlBuilder.Append($"WHERE T.\"{EntityIdFieldName}\" = D.\"{EntityIdFieldName}\";");
             var sqlForDestinationTableUpdate = sqlBuilder.ToString();
 
-            // Create a temporary table.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            // Drop the temporary table if the session already has one: a pooled connection whose reset is turned off (No Reset On Close) keeps that of an attempt that failed. Standalone database connections only. Qualified with pg_temp so that it can never drop a permanent table of the same name.
+            async Task DropLeftoverTempTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
+                sql = $"DROP TABLE IF EXISTS pg_temp.\"{tempTableName}\";";
+                _ = await npgSqlConnection.ExecuteAsync(sql, null, npgSqlTransaction, timeoutSeconds);
+            }
 
+            // Create a temporary table.
+            async Task CreateTempTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
+            {
                 _ = await npgSqlConnection.ExecuteAsync(sqlForTempTableCreate, null, npgSqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Write records to be updated into the temporary table using NpgsqlBinaryImport.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task WriteToTempTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-                
+#pragma warning disable VSTHRD103 // This COPY writes synchronously on purpose, like BeginBinaryImport, StartRow and Complete: WriteAsync per value would add a state machine to every column of the bulk-insert path.
                 using var writer = npgSqlConnection.BeginBinaryImport($"COPY \"{tempTableName}\" ({string.Join(", ", keyAndUpdatableProperties.Select(p => $"\"{p}\""))}) FROM STDIN (FORMAT BINARY)");
+                writer.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
                 foreach (var entity in entitiesToUpdate)
                 {
                     writer.StartRow();
@@ -523,42 +455,40 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
                     }
                 }
                 writer.Complete();
-            }, new Context());
+#pragma warning restore VSTHRD103
+            }
 
             // Create an index on the temporary table.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task CreateIndexAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"CREATE INDEX \"{indexName}\" ON \"{tempTableName}\" (\"{EntityIdFieldName}\");";
                 _ = await npgSqlConnection.ExecuteAsync(sql, null, npgSqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Perform the actual update of records in the destination table.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task UpdateDestinationTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 updatedRecordCount = await npgSqlConnection.ExecuteAsync(sqlForDestinationTableUpdate, null, npgSqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Drop the temporary table.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task DropTempTableAsync(NpgsqlConnection npgSqlConnection, NpgsqlTransaction? npgSqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"DROP TABLE \"{tempTableName}\";";
                 _ = await npgSqlConnection.ExecuteAsync(sql, null, npgSqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
-            // Close the connection if it's a standalone database connection.
-            if (useStandaloneDbConnection == true)
+            if (useStandaloneDbConnection == false)
             {
-                await npgSqlConnection.CloseAsync();
-                npgSqlConnection.Dispose();
+                // Obtain the unit of work's database connection and transaction, and run each step in an execution of its own of the command timeout and retry policy wrap.
+                var npgSqlConnection = pgContext.GetNpgsqlConnection();
+                var npgSqlTransaction = pgContext.GetNpgsqlTransaction();
+                await ExecuteEachStepAsync<NpgsqlConnection, NpgsqlTransaction>(bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, npgSqlConnection, npgSqlTransaction, [CreateTempTableAsync, WriteToTempTableAsync, CreateIndexAsync, UpdateDestinationTableAsync, DropTempTableAsync]);
+            }
+            else
+            {
+                // Run all of the steps in each attempt, on a standalone database connection of the attempt's own, with no transaction spanning them: each statement, the COPY included, commits on its own. A timeout can break the connection it happened on (a COPY's does), so a retry has to open a new one, and the temporary table lives in the session of the attempt that created it, so the whole sequence has to run again, starting with the drop of a temporary table that the session kept from an attempt that failed. The update can be repeated: it sets the same values again.
+                await ExecuteStepsOnStandaloneConnectionAsync<NpgsqlConnection, NpgsqlTransaction>(bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, pgContext.GetStandaloneNpgsqlConnectionAsync, false, () => updatedRecordCount = 0, [DropLeftoverTempTableAsync, CreateTempTableAsync, WriteToTempTableAsync, CreateIndexAsync, UpdateDestinationTableAsync, DropTempTableAsync]);
             }
 
             // Verify that all records were updated or throw an exception.
@@ -582,23 +512,10 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             var formattedTableName = SqlMapperExtensions.FormatTableNameForSql(destinationTableName, "sqlconnection");
             var tempTableName = $"#_MyGeotabAPIAdapter_BulkUpdate_{destinationTableName.Replace(".", "_")}";
             var clusteredIndexName = $"IX_{tempTableName}";
-            
-            SqlConnection? sqlConnection = null;
-            SqlTransaction? sqlTransaction = null;
+
             var sql = "";
             var returnVal = 0;
             var updatedRecordCount = 0;
-
-            // Obtain a database connection and transaction or a standalone database connection.
-            if (useStandaloneDbConnection == false)
-            {
-                sqlConnection = sqlContext.GetSqlConnection();
-                sqlTransaction = sqlContext.GetSqlTransaction();
-            }
-            else
-            { 
-                sqlConnection = await sqlContext.GetStandaloneSqlConnectionAsync();
-            }
 
             // Setup command timeout and retry policies.
             if (bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap == null)
@@ -643,21 +560,22 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             sqlBuilder.Append($" FROM {formattedTableName} D INNER JOIN [{tempTableName}] T ON (T.[{EntityIdFieldName}] = D.[{EntityIdFieldName}]);");
             var sqlForDestinationTableUpdate = sqlBuilder.ToString();
 
-            // Create a temporary table.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            // Drop the temporary table if the session already has one. A defence only: SqlClient resets a pooled connection's session before it is reused, which drops its temporary tables, so a new attempt shouldn't find the table of one that failed; if one ever does, the drop keeps the retry from failing on it. Standalone database connections only.
+            async Task DropLeftoverTempTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
+                sql = $"IF OBJECT_ID(N'tempdb..{tempTableName}') IS NOT NULL DROP TABLE [{tempTableName}];";
+                returnVal = await sqlConnection.ExecuteAsync(sql, null, sqlTransaction, timeoutSeconds);
+            }
 
+            // Create a temporary table.
+            async Task CreateTempTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
+            {
                 _ = await sqlConnection.ExecuteAsync(sqlForTempTableInsert, null, sqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Write records to be updated into the temporary table using SqlBulkCopy.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task WriteToTempTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 using var sqlBulkCopy = new SqlBulkCopy(sqlConnection, SqlBulkCopyOptions.KeepIdentity, sqlTransaction);
                 sqlBulkCopy.DestinationTableName = tempTableName;
                 sqlBulkCopy.BatchSize = BulkOperationBatchSize;
@@ -668,44 +586,39 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
                 }
                 using var reader = ObjectReader.Create(entitiesToUpdate, keyAndUpdatableProperties);
                 await sqlBulkCopy.WriteToServerAsync(reader);
-
-            }, new Context());
+            }
 
             // Create a clustered index on the temporary table.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task CreateIndexAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"CREATE CLUSTERED INDEX [{clusteredIndexName}] ON [{tempTableName}] ( [{EntityIdFieldName}] ASC );";
                 returnVal = await sqlConnection.ExecuteAsync(sql, null, sqlTransaction, timeoutSeconds);
-
-            }, new Context());
+            }
 
             // Perform the actual update of records in the destination table.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task UpdateDestinationTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 updatedRecordCount = await sqlConnection.ExecuteAsync(sqlForDestinationTableUpdate, null, sqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
             // Drop the temporary table.
-            await bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+            async Task DropTempTableAsync(SqlConnection sqlConnection, SqlTransaction? sqlTransaction, int timeoutSeconds)
             {
-                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
-
                 sql = $"DROP TABLE [{tempTableName}];";
                 returnVal = await sqlConnection.ExecuteAsync(sql, null, sqlTransaction, timeoutSeconds);
-            }, new Context());
+            }
 
-            // Close the connection if it's a standalone database connection.
-            if (useStandaloneDbConnection == true)
+            if (useStandaloneDbConnection == false)
             {
-                await sqlConnection.CloseAsync();
-                sqlConnection.Dispose();
+                // Obtain the unit of work's database connection and transaction, and run each step in an execution of its own of the command timeout and retry policy wrap.
+                var sqlConnection = sqlContext.GetSqlConnection();
+                var sqlTransaction = sqlContext.GetSqlTransaction();
+                await ExecuteEachStepAsync<SqlConnection, SqlTransaction>(bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, sqlConnection, sqlTransaction, [CreateTempTableAsync, WriteToTempTableAsync, CreateIndexAsync, UpdateDestinationTableAsync, DropTempTableAsync]);
+            }
+            else
+            {
+                // Run all of the steps in each attempt, on a standalone database connection of the attempt's own, with no transaction spanning them (a commit's timeout would be the connection's Connect Timeout, not the attempt's): each statement commits on its own, and the bulk copy into the temporary table, without a transaction, commits each batch as it goes. A timeout can break the connection it happened on, so a retry has to open a new one, and the temporary table lives in the session of the attempt that created it, so the whole sequence has to run again, starting with the defensive drop of a leftover temporary table. The update can be repeated: it sets the same values again.
+                await ExecuteStepsOnStandaloneConnectionAsync<SqlConnection, SqlTransaction>(bulkUpdateAsyncDatabaseCommandTimeoutAndRetryPolicyWrap, sqlContext.GetStandaloneSqlConnectionAsync, false, () => updatedRecordCount = 0, [DropLeftoverTempTableAsync, CreateTempTableAsync, WriteToTempTableAsync, CreateIndexAsync, UpdateDestinationTableAsync, DropTempTableAsync]);
             }
 
             // Verify that all records were updated or throw an exception.
@@ -713,6 +626,130 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
             {
                 throw new Exception($"Only {updatedRecordCount} of the {entitiesToUpdate.Count()} target records were bulk-updated in the {destinationTableName} table. Database transaction will be rolled-back.");
             }
+        }
+
+        /// <summary>
+        /// Closes and disposes the <paramref name="connection"/>, a standalone database connection, after disposing the <paramref name="transaction"/> begun on it, if any, which rolls the transaction back unless it was committed. A failure to do any of these is swallowed, so that it never hides the exception, if any, with which the work on the connection ended; each is attempted even if the one before it failed.
+        /// </summary>
+        /// <param name="connection">The standalone database connection to close and dispose.</param>
+        /// <param name="transaction">The transaction begun on the <paramref name="connection"/>, if any.</param>
+        /// <returns></returns>
+        static async Task CloseStandaloneConnectionAsync(DbConnection connection, DbTransaction? transaction)
+        {
+            if (transaction != null)
+            {
+                try
+                {
+                    await transaction.DisposeAsync();
+                }
+                catch
+                {
+                    // Swallowed: see the summary.
+                }
+            }
+            try
+            {
+                await connection.CloseAsync();
+            }
+            catch
+            {
+                // Swallowed: see the summary.
+            }
+            try
+            {
+                await connection.DisposeAsync();
+            }
+            catch
+            {
+                // Swallowed: see the summary.
+            }
+        }
+
+        /// <summary>
+        /// Runs each of the <paramref name="steps"/> of a bulk operation, in order, in an execution of its own of the <paramref name="policyWrap"/>, on a unit of work's <paramref name="connection"/> and <paramref name="transaction"/>. Within an execution of the transaction policy, the wrap attempts each step once, and the transaction policy owns its retries (see <see cref="DatabaseResilienceHelper.CreateAsyncPolicyWrapForDatabaseCommandTimeoutAndRetry{TException}(int, int, Logger)"/>).
+        /// </summary>
+        /// <typeparam name="TConnection">The type of the database connection.</typeparam>
+        /// <typeparam name="TTransaction">The type of the database transaction.</typeparam>
+        /// <param name="policyWrap">The database command timeout and retry policy wrap through which to run each step.</param>
+        /// <param name="connection">The unit of work's database connection.</param>
+        /// <param name="transaction">The unit of work's database transaction, or <c>null</c> for a step that doesn't take it.</param>
+        /// <param name="steps">The steps, each of which takes the connection, the transaction and the timeout, in seconds, of the current attempt.</param>
+        /// <returns></returns>
+        static async Task ExecuteEachStepAsync<TConnection, TTransaction>(AsyncPolicyWrap policyWrap, TConnection connection, TTransaction? transaction, IReadOnlyList<Func<TConnection, TTransaction?, int, Task>> steps) where TConnection : DbConnection where TTransaction : DbTransaction
+        {
+            foreach (var step in steps)
+            {
+                await policyWrap.ExecuteAsync(async pollyContext =>
+                {
+                    var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
+                    var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
+
+                    await step(connection, transaction, timeoutSeconds);
+                }, DatabaseResilienceHelper.CreateDatabaseCommandContext(true));
+            }
+        }
+
+        /// <summary>
+        /// Runs all of the <paramref name="steps"/> of a bulk operation, in order, in each attempt of one execution of the <paramref name="policyWrap"/>, on a standalone database connection that the attempt opens with <paramref name="openStandaloneConnectionAsync"/> and closes when it ends, whether it succeeds or fails (<see cref="CloseStandaloneConnectionAsync(DbConnection, DbTransaction?)"/>). If <paramref name="useTransaction"/> is <c>true</c>, the attempt runs the steps in a transaction of its own on that connection and commits it after the last step, so an attempt that fails before then commits nothing; otherwise each statement commits on its own, and a SQL Server bulk copy commits each of its batches.
+        /// <para>
+        /// A step that times out ends the attempt, and the wrap retries the whole sequence, with a longer timeout, on a new connection: a timeout can break the connection it happened on (a PostgreSQL COPY's does), and what the steps before it set up, such as a temporary table, lives in that connection's session. A failure to open the connection (<see cref="DatabaseConnectionException"/>) is kept out of the wrap, which would retry it as a command timeout if it reports a timeout: the attempt keeps it and returns, and it is rethrown, unchanged, as soon as the execution ends - before the caller can look at what the steps did - so that the caller's transaction policy retries it as it retries any other failure to open a connection.
+        /// </para>
+        /// </summary>
+        /// <typeparam name="TConnection">The type of the database connection.</typeparam>
+        /// <typeparam name="TTransaction">The type of the database transaction.</typeparam>
+        /// <param name="policyWrap">The database command timeout and retry policy wrap through which to run the steps.</param>
+        /// <param name="openStandaloneConnectionAsync">Opens a standalone database connection.</param>
+        /// <param name="useTransaction">Whether each attempt runs the steps in a transaction of its own.</param>
+        /// <param name="beforeEachAttempt">OPTIONAL: Run at the start of each attempt, before the steps, so that a count kept by the steps starts over.</param>
+        /// <param name="steps">The steps, each of which takes the connection, the attempt's transaction, if any, and the timeout, in seconds, of the attempt.</param>
+        /// <returns></returns>
+        static async Task ExecuteStepsOnStandaloneConnectionAsync<TConnection, TTransaction>(AsyncPolicyWrap policyWrap, Func<Task<TConnection>> openStandaloneConnectionAsync, bool useTransaction, Action? beforeEachAttempt, IReadOnlyList<Func<TConnection, TTransaction?, int, Task>> steps) where TConnection : DbConnection where TTransaction : DbTransaction
+        {
+            ExceptionDispatchInfo? openFailure = null;
+
+            await policyWrap.ExecuteAsync(async pollyContext =>
+            {
+                var timeoutTimeSpan = (TimeSpan)pollyContext[DatabaseResilienceHelper.PollyContextKeyRetryAttemptTimeoutTimeSpan];
+                var timeoutSeconds = (int)timeoutTimeSpan.TotalSeconds;
+
+                // Open the attempt's own connection. A failure to open it is kept for the caller, not retried here.
+                TConnection connection;
+                try
+                {
+                    connection = await openStandaloneConnectionAsync();
+                }
+                catch (DatabaseConnectionException databaseConnectionException)
+                {
+                    openFailure = ExceptionDispatchInfo.Capture(databaseConnectionException);
+                    return;
+                }
+
+                TTransaction? transaction = null;
+                try
+                {
+                    beforeEachAttempt?.Invoke();
+                    if (useTransaction)
+                    {
+                        transaction = (TTransaction)await connection.BeginTransactionAsync();
+                    }
+                    foreach (var step in steps)
+                    {
+                        await step(connection, transaction, timeoutSeconds);
+                    }
+                    if (transaction != null)
+                    {
+                        await transaction.CommitAsync();
+                    }
+                }
+                finally
+                {
+                    // Close the attempt's connection, after rolling back its transaction, if any, unless it was committed.
+                    await CloseStandaloneConnectionAsync(connection, transaction);
+                }
+            }, DatabaseResilienceHelper.CreateDatabaseCommandContext(false));
+
+            // Rethrow a failure to open the connection, if any, before the caller looks at what the steps did.
+            openFailure?.Throw();
         }
 
         /// <summary>
@@ -817,233 +854,225 @@ namespace MyGeotabAPIAdapter.Database.EntityPersisters
                 throw new ArgumentException($"Null values was provided to the '{nameof(adapterContext)}' property and the '{nameof(useStandaloneDbConnection)}' property was set to false. A value must be provided for one of the the '{nameof(adapterContext)}' property, or '{nameof(useStandaloneDbConnection)}' must be set to true.");
             }
 
-            try
+            if (entitiesToPersist.Any())
             {
+                string databaseTableName = "";
+                long bulkInsertedEntityCount = 0;
+                long bulkUpdatedEntityCount = 0;
+                long bulkDeletedEntityCount = 0;
+                long insertedEntityCount = 0;
+                long updatedEntityCount = 0;
+                long deletedEntityCount = 0;
+                DateTime startTimeUTC;
+                DateTime endTimeUTC;
+                TimeSpan elapsedTime;
+                TimeSpan totalTimeForBulkInserts = new();
+                TimeSpan totalTimeForBulkUpdates = new();
+                TimeSpan totalTimeForBulkDeletes = new();
+                TimeSpan totalTimeForInserts = new();
+                TimeSpan totalTimeForUpdates = new();
+                TimeSpan totalTimeForDeletes = new();
+
+                // Get the name of the database table.
                 if (entitiesToPersist.Any())
                 {
-                    string databaseTableName = "";
-                    long bulkInsertedEntityCount = 0;
-                    long bulkUpdatedEntityCount = 0;
-                    long bulkDeletedEntityCount = 0;
-                    long insertedEntityCount = 0;
-                    long updatedEntityCount = 0;
-                    long deletedEntityCount = 0;
-                    DateTime startTimeUTC;
-                    DateTime endTimeUTC;
-                    TimeSpan elapsedTime;
-                    TimeSpan totalTimeForBulkInserts = new();
-                    TimeSpan totalTimeForBulkUpdates = new();
-                    TimeSpan totalTimeForBulkDeletes = new();
-                    TimeSpan totalTimeForInserts = new();
-                    TimeSpan totalTimeForUpdates = new();
-                    TimeSpan totalTimeForDeletes = new();
+                    databaseTableName = entitiesToPersist.First().DatabaseTableName;
+                }
 
-                    // Get the name of the database table.
-                    if (entitiesToPersist.Any())
+                // Determine the database type.
+                var providerType = ConnectionInfo.DataAccessProviderType.NullValue;
+                if (adapterContext != null)
+                {
+                    providerType = adapterContext.ProviderType;
+                }
+
+                // If PostgreSQL is the database type and the minimum number of entities for bulk operations is met, re-route to the bulk insert/update/delete method. For all other database types or if the entity count threshold is not met, process everything normally. OServiceTracking must also use regular CRUD operations since it has no actual GeotabId column and bulk update logic uses GeotabId.
+                if (providerType == ConnectionInfo.DataAccessProviderType.PostgreSQL && entitiesToPersist.Count() >= MinimumEntityCountForBulkOperations && typeParameterType != typeof(DbOServiceTracking))
+                {
+                    var entitiesToBulkDelete = new List<T>();
+                    var entitiesToBulkInsert = new List<T>();
+                    var entitiesToBulkUpdate = new List<T>();
+                    foreach (var entityToPersist in entitiesToPersist)
                     {
-                        databaseTableName = entitiesToPersist.First().DatabaseTableName;
-                    }
-
-                    // Determine the database type.
-                    var providerType = ConnectionInfo.DataAccessProviderType.NullValue;
-                    if (adapterContext != null)
-                    {
-                        providerType = adapterContext.ProviderType;
-                    }
-
-                    // If PostgreSQL is the database type and the minimum number of entities for bulk operations is met, re-route to the bulk insert/update/delete method. For all other database types or if the entity count threshold is not met, process everything normally. OServiceTracking must also use regular CRUD operations since it has no actual GeotabId column and bulk update logic uses GeotabId.
-                    if (providerType == ConnectionInfo.DataAccessProviderType.PostgreSQL && entitiesToPersist.Count() >= MinimumEntityCountForBulkOperations && typeParameterType != typeof(DbOServiceTracking))
-                    {
-                        var entitiesToBulkDelete = new List<T>();
-                        var entitiesToBulkInsert = new List<T>();
-                        var entitiesToBulkUpdate = new List<T>();
-                        foreach (var entityToPersist in entitiesToPersist)
+                        switch (entityToPersist.DatabaseWriteOperationType)
                         {
-                            switch (entityToPersist.DatabaseWriteOperationType)
-                            {
-                                case Common.DatabaseWriteOperationType.None:
-                                    // Nothing to do with this entity.
-                                    break;
-                                case Common.DatabaseWriteOperationType.Insert:
-                                    entitiesToBulkInsert.Add(entityToPersist);
-                                    break;
-                                case Common.DatabaseWriteOperationType.Update:
-                                    entitiesToBulkUpdate.Add(entityToPersist);
-                                    break;
-                                case Common.DatabaseWriteOperationType.Delete:
-                                    entitiesToBulkDelete.Add(entityToPersist);
-                                    break;
-                                default:
-                                    throw new NotSupportedException($"The {entityToPersist.DatabaseWriteOperationType} DatabaseWriteOperationType is not supported by this method.");
-                            }
-                        }
-
-                        // Bulk Insert.
-                        bulkInsertedEntityCount = entitiesToBulkInsert.Count;
-                        if (entitiesToBulkInsert.Any())
-                        {
-                            startTimeUTC = DateTime.UtcNow;
-                            await BulkInsertPostgreSQLAsync(adapterContext, entitiesToBulkInsert, databaseTableName, useStandaloneDbConnection);
-                            endTimeUTC = DateTime.UtcNow;
-                            totalTimeForBulkInserts = endTimeUTC.Subtract(startTimeUTC);
-                        }
-
-                        // Bulk Update.
-                        bulkUpdatedEntityCount = entitiesToBulkUpdate.Count;
-                        if (entitiesToBulkUpdate.Any())
-                        {
-                            startTimeUTC = DateTime.UtcNow;
-                            await BulkUpdatePostgreSQLAsync(adapterContext, entitiesToBulkUpdate, databaseTableName, useStandaloneDbConnection);
-                            endTimeUTC = DateTime.UtcNow;
-                            totalTimeForBulkUpdates = endTimeUTC.Subtract(startTimeUTC);
-                        }
-
-                        // Bulk Delete.
-                        bulkDeletedEntityCount = entitiesToBulkDelete.Count;
-                        if (entitiesToBulkDelete.Any())
-                        {
-                            startTimeUTC = DateTime.UtcNow;
-                            await BulkDeletePostgreSQLAsync(adapterContext, entitiesToBulkDelete, databaseTableName, useStandaloneDbConnection);
-                            endTimeUTC = DateTime.UtcNow;
-                            totalTimeForBulkDeletes = endTimeUTC.Subtract(startTimeUTC);
-                        }
-                    }
-                    // If SQL Server is the database type and the minimum number of entities for bulk operations is met, re-route to the bulk insert/update/delete method. For all other database types or if the entity count threshold is not met, process everything normally. OServiceTracking must also use regular CRUD operations since it has no actual GeotabId column and bulk update logic uses GeotabId.
-                    else if (providerType == ConnectionInfo.DataAccessProviderType.SQLServer && entitiesToPersist.Count() >= MinimumEntityCountForBulkOperations && typeParameterType != typeof(DbOServiceTracking))
-                    {
-                        var entitiesToBulkDelete = new List<T>();
-                        var entitiesToBulkInsert = new List<T>();
-                        var entitiesToBulkUpdate = new List<T>();
-                        foreach (var entityToPersist in entitiesToPersist)
-                        {
-                            switch (entityToPersist.DatabaseWriteOperationType)
-                            {
-                                case Common.DatabaseWriteOperationType.None:
-                                    // Nothing to do with this entity.
-                                    break;
-                                case Common.DatabaseWriteOperationType.Insert:
-                                    entitiesToBulkInsert.Add(entityToPersist);
-                                    break;
-                                case Common.DatabaseWriteOperationType.Update:
-                                    entitiesToBulkUpdate.Add(entityToPersist);
-                                    break;
-                                case Common.DatabaseWriteOperationType.Delete:
-                                    entitiesToBulkDelete.Add(entityToPersist);
-                                    break;
-                                default:
-                                    throw new NotSupportedException($"The {entityToPersist.DatabaseWriteOperationType} DatabaseWriteOperationType is not supported by this method.");
-                            }
-                        }
-
-                        // Bulk Insert.
-                        bulkInsertedEntityCount = entitiesToBulkInsert.Count;
-                        if (entitiesToBulkInsert.Any())
-                        {
-                            startTimeUTC = DateTime.UtcNow;
-                            await BulkInsertSqlServerAsync(adapterContext, entitiesToBulkInsert, databaseTableName, useStandaloneDbConnection);
-                            endTimeUTC = DateTime.UtcNow;
-                            totalTimeForBulkInserts = endTimeUTC.Subtract(startTimeUTC);
-                        }
-
-                        // Bulk Update.
-                        bulkUpdatedEntityCount = entitiesToBulkUpdate.Count;
-                        if (entitiesToBulkUpdate.Any())
-                        {
-                            startTimeUTC = DateTime.UtcNow;
-                            await BulkUpdateSqlServerAsync(adapterContext, entitiesToBulkUpdate, databaseTableName, useStandaloneDbConnection);
-                            endTimeUTC = DateTime.UtcNow;
-                            totalTimeForBulkUpdates = endTimeUTC.Subtract(startTimeUTC);
-                        }
-
-                        // Bulk Delete.
-                        bulkDeletedEntityCount = entitiesToBulkDelete.Count;
-                        if (entitiesToBulkDelete.Any())
-                        {
-                            startTimeUTC = DateTime.UtcNow;
-                            await BulkDeleteSqlServerAsync(adapterContext, entitiesToBulkDelete, databaseTableName, useStandaloneDbConnection);
-                            endTimeUTC = DateTime.UtcNow;
-                            totalTimeForBulkDeletes = endTimeUTC.Subtract(startTimeUTC);
-                        }
-                    }
-                    else
-                    {
-                        // Normal processing of entities if not using bulk processing.
-                        var entityRepo = new BaseRepository<T>(context);
-
-                        // Persist all of the entities:
-                        foreach (var entityToPersist in entitiesToPersist)
-                        {
-                            if (entityToPersist.DatabaseWriteOperationType == Common.DatabaseWriteOperationType.None)
-                            {
-                                // Nothing to do with this entity. 
-                                continue;
-                            }
-
-                            startTimeUTC = DateTime.UtcNow;
-                            switch (entityToPersist.DatabaseWriteOperationType)
-                            {
-                                case Common.DatabaseWriteOperationType.Insert:
-                                    await entityRepo.InsertAsync(entityToPersist, cancellationTokenSource, useStandaloneDbConnection, adapterContext);
-                                    endTimeUTC = DateTime.UtcNow;
-                                    elapsedTime = endTimeUTC.Subtract(startTimeUTC);
-                                    totalTimeForInserts = totalTimeForInserts.Add(elapsedTime);
-                                    insertedEntityCount++;
-                                    break;
-                                case Common.DatabaseWriteOperationType.Update:
-                                    await entityRepo.UpdateAsync(entityToPersist, cancellationTokenSource, useStandaloneDbConnection, adapterContext);
-                                    endTimeUTC = DateTime.UtcNow;
-                                    elapsedTime = endTimeUTC.Subtract(startTimeUTC);
-                                    totalTimeForUpdates = totalTimeForUpdates.Add(elapsedTime);
-                                    updatedEntityCount++;
-                                    break;
-                                case Common.DatabaseWriteOperationType.Delete:
-                                    await entityRepo.DeleteAsync(entityToPersist, cancellationTokenSource, useStandaloneDbConnection, adapterContext);
-                                    endTimeUTC = DateTime.UtcNow;
-                                    elapsedTime = endTimeUTC.Subtract(startTimeUTC);
-                                    totalTimeForDeletes = totalTimeForDeletes.Add(elapsedTime);
-                                    deletedEntityCount++;
-                                    break;
-                                default:
-                                    throw new NotSupportedException($"The {entityToPersist.DatabaseWriteOperationType} DatabaseWriteOperationType is not supported by this method.");
-                            }
-                            entityToPersist.DatabaseWriteOperationType = Common.DatabaseWriteOperationType.None;
+                            case Common.DatabaseWriteOperationType.None:
+                                // Nothing to do with this entity.
+                                break;
+                            case Common.DatabaseWriteOperationType.Insert:
+                                entitiesToBulkInsert.Add(entityToPersist);
+                                break;
+                            case Common.DatabaseWriteOperationType.Update:
+                                entitiesToBulkUpdate.Add(entityToPersist);
+                                break;
+                            case Common.DatabaseWriteOperationType.Delete:
+                                entitiesToBulkDelete.Add(entityToPersist);
+                                break;
+                            default:
+                                throw new NotSupportedException($"The {entityToPersist.DatabaseWriteOperationType} DatabaseWriteOperationType is not supported by this method.");
                         }
                     }
 
-                    // Log details of the persistence operation(s): 
-                    if (logPersistenceOperationDetails == true)
+                    // Bulk Insert.
+                    bulkInsertedEntityCount = entitiesToBulkInsert.Count;
+                    if (entitiesToBulkInsert.Any())
                     {
-                        if (bulkInsertedEntityCount > 0)
-                        {
-                            entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.BulkInsert, bulkInsertedEntityCount, context.Database, databaseTableName, totalTimeForBulkInserts, logLevel);
-                        }
-                        if (bulkUpdatedEntityCount > 0)
-                        {
-                            entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.BulkUpdate, bulkUpdatedEntityCount, context.Database, databaseTableName, totalTimeForBulkUpdates, logLevel);
-                        }
-                        if (bulkDeletedEntityCount > 0)
-                        {
-                            entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.BulkDelete, bulkDeletedEntityCount, context.Database, databaseTableName, totalTimeForBulkDeletes, logLevel);
-                        }
-                        if (insertedEntityCount > 0)
-                        {
-                            entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.Insert, insertedEntityCount, context.Database, databaseTableName, totalTimeForInserts, logLevel);
-                        }
-                        if (updatedEntityCount > 0)
-                        {
-                            entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.Update, updatedEntityCount, context.Database, databaseTableName, totalTimeForUpdates, logLevel);
-                        }
-                        if (deletedEntityCount > 0)
-                        {
-                            entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.Delete, deletedEntityCount, context.Database, databaseTableName, totalTimeForDeletes, logLevel);
-                        }
+                        startTimeUTC = DateTime.UtcNow;
+                        await BulkInsertPostgreSQLAsync(adapterContext, entitiesToBulkInsert, databaseTableName, useStandaloneDbConnection);
+                        endTimeUTC = DateTime.UtcNow;
+                        totalTimeForBulkInserts = endTimeUTC.Subtract(startTimeUTC);
+                    }
+
+                    // Bulk Update.
+                    bulkUpdatedEntityCount = entitiesToBulkUpdate.Count;
+                    if (entitiesToBulkUpdate.Any())
+                    {
+                        startTimeUTC = DateTime.UtcNow;
+                        await BulkUpdatePostgreSQLAsync(adapterContext, entitiesToBulkUpdate, databaseTableName, useStandaloneDbConnection);
+                        endTimeUTC = DateTime.UtcNow;
+                        totalTimeForBulkUpdates = endTimeUTC.Subtract(startTimeUTC);
+                    }
+
+                    // Bulk Delete.
+                    bulkDeletedEntityCount = entitiesToBulkDelete.Count;
+                    if (entitiesToBulkDelete.Any())
+                    {
+                        startTimeUTC = DateTime.UtcNow;
+                        await BulkDeletePostgreSQLAsync(adapterContext, entitiesToBulkDelete, databaseTableName, useStandaloneDbConnection);
+                        endTimeUTC = DateTime.UtcNow;
+                        totalTimeForBulkDeletes = endTimeUTC.Subtract(startTimeUTC);
                     }
                 }
-            }
-            catch (Exception)
-            {
-                cancellationTokenSource.Cancel();
-                throw;
+                // If SQL Server is the database type and the minimum number of entities for bulk operations is met, re-route to the bulk insert/update/delete method. For all other database types or if the entity count threshold is not met, process everything normally. OServiceTracking must also use regular CRUD operations since it has no actual GeotabId column and bulk update logic uses GeotabId.
+                else if (providerType == ConnectionInfo.DataAccessProviderType.SQLServer && entitiesToPersist.Count() >= MinimumEntityCountForBulkOperations && typeParameterType != typeof(DbOServiceTracking))
+                {
+                    var entitiesToBulkDelete = new List<T>();
+                    var entitiesToBulkInsert = new List<T>();
+                    var entitiesToBulkUpdate = new List<T>();
+                    foreach (var entityToPersist in entitiesToPersist)
+                    {
+                        switch (entityToPersist.DatabaseWriteOperationType)
+                        {
+                            case Common.DatabaseWriteOperationType.None:
+                                // Nothing to do with this entity.
+                                break;
+                            case Common.DatabaseWriteOperationType.Insert:
+                                entitiesToBulkInsert.Add(entityToPersist);
+                                break;
+                            case Common.DatabaseWriteOperationType.Update:
+                                entitiesToBulkUpdate.Add(entityToPersist);
+                                break;
+                            case Common.DatabaseWriteOperationType.Delete:
+                                entitiesToBulkDelete.Add(entityToPersist);
+                                break;
+                            default:
+                                throw new NotSupportedException($"The {entityToPersist.DatabaseWriteOperationType} DatabaseWriteOperationType is not supported by this method.");
+                        }
+                    }
+
+                    // Bulk Insert.
+                    bulkInsertedEntityCount = entitiesToBulkInsert.Count;
+                    if (entitiesToBulkInsert.Any())
+                    {
+                        startTimeUTC = DateTime.UtcNow;
+                        await BulkInsertSqlServerAsync(adapterContext, entitiesToBulkInsert, databaseTableName, useStandaloneDbConnection);
+                        endTimeUTC = DateTime.UtcNow;
+                        totalTimeForBulkInserts = endTimeUTC.Subtract(startTimeUTC);
+                    }
+
+                    // Bulk Update.
+                    bulkUpdatedEntityCount = entitiesToBulkUpdate.Count;
+                    if (entitiesToBulkUpdate.Any())
+                    {
+                        startTimeUTC = DateTime.UtcNow;
+                        await BulkUpdateSqlServerAsync(adapterContext, entitiesToBulkUpdate, databaseTableName, useStandaloneDbConnection);
+                        endTimeUTC = DateTime.UtcNow;
+                        totalTimeForBulkUpdates = endTimeUTC.Subtract(startTimeUTC);
+                    }
+
+                    // Bulk Delete.
+                    bulkDeletedEntityCount = entitiesToBulkDelete.Count;
+                    if (entitiesToBulkDelete.Any())
+                    {
+                        startTimeUTC = DateTime.UtcNow;
+                        await BulkDeleteSqlServerAsync(adapterContext, entitiesToBulkDelete, databaseTableName, useStandaloneDbConnection);
+                        endTimeUTC = DateTime.UtcNow;
+                        totalTimeForBulkDeletes = endTimeUTC.Subtract(startTimeUTC);
+                    }
+                }
+                else
+                {
+                    // Normal processing of entities if not using bulk processing.
+                    var entityRepo = new BaseRepository<T>(context);
+
+                    // Persist all of the entities:
+                    foreach (var entityToPersist in entitiesToPersist)
+                    {
+                        if (entityToPersist.DatabaseWriteOperationType == Common.DatabaseWriteOperationType.None)
+                        {
+                            // Nothing to do with this entity. 
+                            continue;
+                        }
+
+                        startTimeUTC = DateTime.UtcNow;
+                        switch (entityToPersist.DatabaseWriteOperationType)
+                        {
+                            case Common.DatabaseWriteOperationType.Insert:
+                                await entityRepo.InsertAsync(entityToPersist, cancellationTokenSource, useStandaloneDbConnection, adapterContext);
+                                endTimeUTC = DateTime.UtcNow;
+                                elapsedTime = endTimeUTC.Subtract(startTimeUTC);
+                                totalTimeForInserts = totalTimeForInserts.Add(elapsedTime);
+                                insertedEntityCount++;
+                                break;
+                            case Common.DatabaseWriteOperationType.Update:
+                                await entityRepo.UpdateAsync(entityToPersist, cancellationTokenSource, useStandaloneDbConnection, adapterContext);
+                                endTimeUTC = DateTime.UtcNow;
+                                elapsedTime = endTimeUTC.Subtract(startTimeUTC);
+                                totalTimeForUpdates = totalTimeForUpdates.Add(elapsedTime);
+                                updatedEntityCount++;
+                                break;
+                            case Common.DatabaseWriteOperationType.Delete:
+                                await entityRepo.DeleteAsync(entityToPersist, cancellationTokenSource, useStandaloneDbConnection, adapterContext);
+                                endTimeUTC = DateTime.UtcNow;
+                                elapsedTime = endTimeUTC.Subtract(startTimeUTC);
+                                totalTimeForDeletes = totalTimeForDeletes.Add(elapsedTime);
+                                deletedEntityCount++;
+                                break;
+                            default:
+                                throw new NotSupportedException($"The {entityToPersist.DatabaseWriteOperationType} DatabaseWriteOperationType is not supported by this method.");
+                        }
+                        entityToPersist.DatabaseWriteOperationType = Common.DatabaseWriteOperationType.None;
+                    }
+                }
+
+                // Log details of the persistence operation(s): 
+                if (logPersistenceOperationDetails == true)
+                {
+                    if (bulkInsertedEntityCount > 0)
+                    {
+                        entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.BulkInsert, bulkInsertedEntityCount, context.Database, databaseTableName, totalTimeForBulkInserts, logLevel);
+                    }
+                    if (bulkUpdatedEntityCount > 0)
+                    {
+                        entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.BulkUpdate, bulkUpdatedEntityCount, context.Database, databaseTableName, totalTimeForBulkUpdates, logLevel);
+                    }
+                    if (bulkDeletedEntityCount > 0)
+                    {
+                        entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.BulkDelete, bulkDeletedEntityCount, context.Database, databaseTableName, totalTimeForBulkDeletes, logLevel);
+                    }
+                    if (insertedEntityCount > 0)
+                    {
+                        entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.Insert, insertedEntityCount, context.Database, databaseTableName, totalTimeForInserts, logLevel);
+                    }
+                    if (updatedEntityCount > 0)
+                    {
+                        entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.Update, updatedEntityCount, context.Database, databaseTableName, totalTimeForUpdates, logLevel);
+                    }
+                    if (deletedEntityCount > 0)
+                    {
+                        entityPersistenceLogger.LogPersistenceOperationDetails(Common.DatabaseWriteOperationType.Delete, deletedEntityCount, context.Database, databaseTableName, totalTimeForDeletes, logLevel);
+                    }
+                }
             }
         }
     }

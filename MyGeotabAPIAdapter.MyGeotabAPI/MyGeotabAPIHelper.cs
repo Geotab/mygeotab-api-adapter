@@ -82,7 +82,7 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         }
 
         /// <inheritdoc/>
-        public async Task AuthenticateMyGeotabApiAsync(string userName, string password, string database, string server, int requestTimeoutSeconds = DefaultTimeoutSeconds)
+        public async Task AuthenticateMyGeotabApiAsync(string userName, string password, string database, string server, int requestTimeoutSeconds = DefaultTimeoutSeconds, CancellationToken cancellationToken = default)
         {
             logger.Info($"Authenticating MyGeotab API (server:'{server}', database:'{database}', user:'{userName}').");
 
@@ -92,21 +92,29 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             { 
                 requestTimeoutMilliseconds = requestTimeoutSeconds * 1000;
             }
-            SetAsyncPolicyWrapForMyGeotabAPICalls(requestTimeoutSeconds);
+            SetAsyncPolicyWrapForMyGeotabAPICalls();
 
             MyGeotabAPI = new API(userName, password, null, database, server, requestTimeoutMilliseconds);
 
             try
             {
-                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                // The caller's token reaches the retry policy, which stops retrying and ends its wait between attempts
+                // when it is cancelled, and the request itself. The token the policy passes to the delegate is left unused,
+                // as before; the request's time limit is the MyGeotab API client's request timeout.
+                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                 {
-                    await MyGeotabAPI.AuthenticateAsync();
-                }, new Context());
+                    await MyGeotabAPI.AuthenticateAsync(cancellationToken);
+                }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(requestTimeoutSeconds, cancellationToken), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller, not a loss of connectivity: let the cancellation through as it is.
+                throw;
             }
             catch (Exception exception)
             {
-                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise, just pass it along.
-                if (exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
+                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise (including the server's rejection of the request as invalid), just pass it along.
+                if (MyGeotabAPIResilienceHelper.IsMyGeotabRequestRejectedAsInvalid(exception) == false && exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
                 {
                     throw new MyGeotabConnectionException("An exception occurred while attempting to authenticate the MyGeotab API.", exception);
                 }
@@ -118,10 +126,10 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         }
 
         /// <inheritdoc/>
-        public async Task<IList<T>> GetAsync<T>(Search search = null, int timeoutSeconds = DefaultTimeoutSeconds) where T : class, IEntity
+        public async Task<IList<T>> GetAsync<T>(Search search = null, int timeoutSeconds = DefaultTimeoutSeconds, CancellationToken cancellationToken = default) where T : class, IEntity
         {
             ValidateTimeoutSeconds(timeoutSeconds);
-            SetAsyncPolicyWrapForMyGeotabAPICalls(timeoutSeconds);
+            SetAsyncPolicyWrapForMyGeotabAPICalls();
 
             // Obtain the type parameter type (for logging purposes).
             Type typeParameterType = typeof(T);
@@ -129,13 +137,21 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             IList<T> result = null;
             try
             {
-                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                // The caller's token reaches the retry policy, which stops retrying and ends its wait between attempts
+                // when it is cancelled, and each attempt's request, alongside the attempt's own timeout.
+                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                 {
-                    using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                    using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                     {
+                        cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                         result = await MyGeotabAPI.CallAsync<IList<T>>("Get", typeof(T), new { search }, cancellationTokenSource.Token);
                     }
-                }, new Context());
+                }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller (the adapter is stopping), not a timeout: let the cancellation through as it is.
+                throw;
             }
             catch (OperationCanceledException exception)
             {
@@ -143,8 +159,8 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             }
             catch (Exception exception)
             {
-                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise, just pass it along.
-                if (exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
+                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise (including the server's rejection of the request as invalid), just pass it along.
+                if (MyGeotabAPIResilienceHelper.IsMyGeotabRequestRejectedAsInvalid(exception) == false && exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
                 {
                     throw new MyGeotabConnectionException("An exception occurred while attempting to get data from the Geotab API via CallAsync (Get).", exception);
                 }
@@ -163,10 +179,10 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         }
 
         /// <inheritdoc/>
-        public async Task<FeedResult<T>> GetFeedAsync<T>(DateTime? fromDate = null, int resultsLimit = GetFeedResultLimitDefaultConst, int timeoutSeconds = DefaultTimeoutSeconds) where T : class, IEntity
+        public async Task<FeedResult<T>> GetFeedAsync<T>(DateTime? fromDate = null, int resultsLimit = GetFeedResultLimitDefaultConst, int timeoutSeconds = DefaultTimeoutSeconds, CancellationToken cancellationToken = default) where T : class, IEntity
         {
             ValidateTimeoutSeconds(timeoutSeconds);
-            SetAsyncPolicyWrapForMyGeotabAPICalls(timeoutSeconds);
+            SetAsyncPolicyWrapForMyGeotabAPICalls();
 
             // Obtain the type parameter type (for logging purposes).
             Type typeParameterType = typeof(T);
@@ -174,13 +190,16 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             FeedResult<T> result = null;
             try
             {
+                // The caller's token reaches the retry policy, which stops retrying and ends its wait between attempts
+                // when it is cancelled, and each attempt's request, alongside the attempt's own timeout.
                 if (typeParameterType.Name == nameof(DutyStatusLog))
                 {
                     // Use a DutyStatusLogSearch with IncludeModifications set to true to include modification history of the DutyStatusLog results.
-                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                     {
-                        using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                        using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                         {
+                            cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                             result = await MyGeotabAPI.CallAsync<FeedResult<T>>("GetFeed", typeof(T), new
                             {
                                 search = new DutyStatusLogSearch
@@ -191,15 +210,16 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                                 resultsLimit
                             }, cancellationTokenSource.Token);
                         }
-                    }, new Context());
+                    }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
                 }
                 else if (typeParameterType.Name == nameof(ExceptionEvent))
                 {
                     // Use an ExceptionEventSearch to enrure that invalidated ExceptionEvents are included in the data feed (since they are not by default).
-                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                     {
-                        using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                        using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                         {
+                            cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                             result = await MyGeotabAPI.CallAsync<FeedResult<T>>("GetFeed", typeof(T), new
                             {
                                 search = new ExceptionEventSearch
@@ -212,15 +232,16 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                                 resultsLimit
                             }, cancellationTokenSource.Token);
                         }
-                    }, new Context());
+                    }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
                 }
                 else if (typeParameterType.Name == nameof(Trip))
                 {
                     // Use a TripSearch to enrure that deleted Trips will be included in the data feed (since they are not by default).
-                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                     {
-                        using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                        using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                         {
+                            cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                             result = await MyGeotabAPI.CallAsync<FeedResult<T>>("GetFeed", typeof(T), new
                             {
                                 search = new TripSearch
@@ -231,15 +252,16 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                                 resultsLimit
                             }, cancellationTokenSource.Token);
                         }
-                    }, new Context());
+                    }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
                 }
                 else
                 {
                     // Use the default search that includes FromDate only.
-                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                     {
-                        using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                        using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                         {
+                            cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                             result = await MyGeotabAPI.CallAsync<FeedResult<T>>("GetFeed", typeof(T), new
                             {
                                 resultsLimit,
@@ -249,8 +271,13 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                                 }
                             }, cancellationTokenSource.Token);
                         }
-                    }, new Context());
+                    }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller (the adapter is stopping), not a timeout: let the cancellation through as it is.
+                throw;
             }
             catch (OperationCanceledException exception)
             {
@@ -258,8 +285,8 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             }
             catch (Exception exception)
             {
-                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise, just pass it along.
-                if (exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
+                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise (including the server's rejection of the request as invalid), just pass it along.
+                if (MyGeotabAPIResilienceHelper.IsMyGeotabRequestRejectedAsInvalid(exception) == false && exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
                 {
                     throw new MyGeotabConnectionException("An exception occurred while attempting to get data from the Geotab API via CallAsync (GetFeed).", exception);
                 }
@@ -278,10 +305,10 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         }
 
         /// <inheritdoc/>
-        public async Task<FeedResult<T>> GetFeedAsync<T>(long? fromVersion, int resultsLimit = GetFeedResultLimitDefaultConst, int timeoutSeconds = DefaultTimeoutSeconds) where T : class, IEntity
+        public async Task<FeedResult<T>> GetFeedAsync<T>(long? fromVersion, int resultsLimit = GetFeedResultLimitDefaultConst, int timeoutSeconds = DefaultTimeoutSeconds, CancellationToken cancellationToken = default) where T : class, IEntity
         {
             ValidateTimeoutSeconds(timeoutSeconds);
-            SetAsyncPolicyWrapForMyGeotabAPICalls(timeoutSeconds);
+            SetAsyncPolicyWrapForMyGeotabAPICalls();
 
             // Obtain the type parameter type (for logging purposes).
             Type typeParameterType = typeof(T);
@@ -289,13 +316,16 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             FeedResult<T> result = null;
             try
             {
+                // The caller's token reaches the retry policy, which stops retrying and ends its wait between attempts
+                // when it is cancelled, and each attempt's request, alongside the attempt's own timeout.
                 if (typeParameterType.Name == nameof(DutyStatusLog))
                 {
                     // Use a DutyStatusLogSearch with IncludeModifications set to true to include modification history of the DutyStatusLog results.
-                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                     {
-                        using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                        using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                         {
+                            cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                             result = await MyGeotabAPI.CallAsync<FeedResult<T>>("GetFeed", typeof(T), new
                             {
                                 search = new DutyStatusLogSearch
@@ -306,15 +336,16 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                                 resultsLimit
                             }, cancellationTokenSource.Token);
                         }
-                    }, new Context());
+                    }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
                 }
                 else if (typeParameterType.Name == nameof(ExceptionEvent))
                 {
                     // Use an ExceptionEventSearch to enrure that invalidated ExceptionEvents are included in the data feed (since they are not by default).
-                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                     {
-                        using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                        using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                         {
+                            cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                             result = await MyGeotabAPI.CallAsync<FeedResult<T>>("GetFeed", typeof(T), new
                             {
                                 search = new ExceptionEventSearch
@@ -327,15 +358,16 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                                 resultsLimit
                             }, cancellationTokenSource.Token);
                         }
-                    }, new Context());
+                    }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
                 }
                 else if (typeParameterType.Name == nameof(Trip))
                 {
                     // Use an TripSearch to enrure that deleted Trips are included in the data feed (since they are not by default).
-                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                     {
-                        using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                        using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                         {
+                            cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                             result = await MyGeotabAPI.CallAsync<FeedResult<T>>("GetFeed", typeof(T), new
                             {
                                 search = new TripSearch
@@ -346,23 +378,29 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                                 resultsLimit
                             }, cancellationTokenSource.Token);
                         }
-                    }, new Context());
+                    }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
                 }
                 else
                 {
                     // Use the default search that includes FromVersion only.
-                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                    await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                     {
-                        using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                        using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                         {
+                            cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                             result = await MyGeotabAPI.CallAsync<FeedResult<T>>("GetFeed", typeof(T), new
                             {
                                 fromVersion,
                                 resultsLimit
                             }, cancellationTokenSource.Token);
                         }
-                    }, new Context());
+                    }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller (the adapter is stopping), not a timeout: let the cancellation through as it is.
+                throw;
             }
             catch (OperationCanceledException exception)
             {
@@ -370,8 +408,8 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             }
             catch (Exception exception)
             {
-                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise, just pass it along.
-                if (exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
+                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise (including the server's rejection of the request as invalid), just pass it along.
+                if (MyGeotabAPIResilienceHelper.IsMyGeotabRequestRejectedAsInvalid(exception) == false && exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
                 {
                     throw new MyGeotabConnectionException("An exception occurred while attempting to get data from the Geotab API via CallAsync (GetFeed).", exception);
                 }
@@ -390,21 +428,29 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         }
 
         /// <inheritdoc/>
-        public async Task<VersionInformation> GetVersionInformationAsync(int timeoutSeconds = DefaultTimeoutSeconds)
+        public async Task<VersionInformation> GetVersionInformationAsync(int timeoutSeconds = DefaultTimeoutSeconds, CancellationToken cancellationToken = default)
         {
             ValidateTimeoutSeconds(timeoutSeconds);
-            SetAsyncPolicyWrapForMyGeotabAPICalls(timeoutSeconds);
+            SetAsyncPolicyWrapForMyGeotabAPICalls();
 
             VersionInformation result = null;
             try
             {
-                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                // The caller's token reaches the retry policy, which stops retrying and ends its wait between attempts
+                // when it is cancelled, and the request itself, alongside the request's own timeout.
+                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                 {
-                    using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                    using (var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                     {
+                        cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                         result = await MyGeotabAPI.CallAsync<VersionInformation>("GetVersionInformation", null, cancellationTokenSource.Token);
                     }
-                }, new Context());
+                }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller, not a timeout: let the cancellation through as it is.
+                throw;
             }
             catch (OperationCanceledException exception)
             {
@@ -412,8 +458,8 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             }
             catch (Exception exception)
             {
-                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise, just pass it along.
-                if (exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
+                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise (including the server's rejection of the request as invalid), just pass it along.
+                if (MyGeotabAPIResilienceHelper.IsMyGeotabRequestRejectedAsInvalid(exception) == false && exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
                 {
                     throw new MyGeotabConnectionException("An exception occurred while attempting to get data from the Geotab API via CallAsync (GetVersionInformation).", exception);
                 }
@@ -432,10 +478,10 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         }
 
         /// <inheritdoc/>
-        public async Task<Id> AddAsync<T>(T entity, int timeoutSeconds = DefaultTimeoutSeconds) where T : class, IEntity
+        public async Task<Id> AddAsync<T>(T entity, int timeoutSeconds = DefaultTimeoutSeconds, CancellationToken cancellationToken = default) where T : class, IEntity
         {
             ValidateTimeoutSeconds(timeoutSeconds);
-            SetAsyncPolicyWrapForMyGeotabAPICalls(timeoutSeconds);
+            SetAsyncPolicyWrapForMyGeotabAPICalls();
 
             // Obtain the type parameter type (for logging purposes).
             Type typeParameterType = typeof(T);
@@ -443,13 +489,21 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             Id result = null;
             try
             {
-                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                // The caller's token reaches the retry policy, which stops retrying and ends its wait between attempts
+                // when it is cancelled. It does not reach the request: a write in flight is left to finish or time out,
+                // since MyGeotab may already have applied it, and a write cut off would leave that unknown.
+                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                 {
                     using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
                     {
                         result = await MyGeotabAPI.CallAsync<Id>("Add", typeof(T), new { entity }, cancellationTokenSource.Token);
                     }
-                }, new Context());
+                }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller (the adapter is stopping) in the wait before a retry, not a timeout: let the cancellation through as it is.
+                throw;
             }
             catch (OperationCanceledException exception)
             {
@@ -457,8 +511,8 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             }
             catch (Exception exception)
             {
-                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise, just pass it along.
-                if (exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
+                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise (including a non-retryable server error such as a duplicate, and the server's rejection of the request as invalid), just pass it along.
+                if (MyGeotabAPIResilienceHelper.IsNonRetryableMyGeotabException(exception) == false && MyGeotabAPIResilienceHelper.IsMyGeotabRequestRejectedAsInvalid(exception) == false && exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
                 {
                     throw new MyGeotabConnectionException("An exception occurred while attempting to add data to the Geotab API via CallAsync (Add).", exception);
                 }
@@ -477,23 +531,31 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         }
 
         /// <inheritdoc/>
-        public async Task SetAsync<T>(T entity, int timeoutSeconds = DefaultTimeoutSeconds) where T : class, IEntity
+        public async Task SetAsync<T>(T entity, int timeoutSeconds = DefaultTimeoutSeconds, CancellationToken cancellationToken = default) where T : class, IEntity
         {
             ValidateTimeoutSeconds(timeoutSeconds);
-            SetAsyncPolicyWrapForMyGeotabAPICalls(timeoutSeconds);
+            SetAsyncPolicyWrapForMyGeotabAPICalls();
 
             // Obtain the type parameter type (for logging purposes).
             Type typeParameterType = typeof(T);
 
             try
             {
-                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async pollyContext =>
+                // The caller's token reaches the retry policy, which stops retrying and ends its wait between attempts
+                // when it is cancelled. It does not reach the request: a write in flight is left to finish or time out,
+                // since MyGeotab may already have applied it, and a write cut off would leave that unknown.
+                await asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap.ExecuteAsync(async (pollyContext, _) =>
                 {
                     using (var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
                     {
                         await MyGeotabAPI.CallAsync<T>("Set", typeof(T), new { entity }, cancellationTokenSource.Token);
                     }
-                }, new Context());
+                }, MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(timeoutSeconds, cancellationToken), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancelled by the caller (the adapter is stopping) in the wait before a retry, not a timeout: let the cancellation through as it is.
+                throw;
             }
             catch (OperationCanceledException exception)
             {
@@ -501,8 +563,8 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
             }
             catch (Exception exception)
             {
-                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise, just pass it along.
-                if (exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
+                // If the exception is related to connectivity, wrap it in a MyGeotabConnectionException. Otherwise (including a non-retryable server error such as a duplicate, and the server's rejection of the request as invalid), just pass it along.
+                if (MyGeotabAPIResilienceHelper.IsNonRetryableMyGeotabException(exception) == false && MyGeotabAPIResilienceHelper.IsMyGeotabRequestRejectedAsInvalid(exception) == false && exceptionHelper.ExceptionIsRelatedToMyGeotabConnectivityLoss(exception))
                 {
                     throw new MyGeotabConnectionException("An exception occurred while attempting to get data from the Geotab API via CallAsync (Set).", exception);
                 }
@@ -514,15 +576,14 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         }
 
         /// <summary>
-        /// Sets the <see cref="asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap"/> if it hasn't already been set.
+        /// Sets the <see cref="asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap"/> if it hasn't already been set. The policies do not limit the duration of an attempt: each attempt is bounded by the call's own timeout (and the MyGeotab API client's request timeout), and a retry uses the same timeout. Each call passes its timeout to the policies, for logging, in the Polly <see cref="Context"/> created by <see cref="MyGeotabAPIResilienceHelper.CreateContextForMyGeotabAPICall(int, CancellationToken)"/>.
         /// </summary>
-        /// <param name="timeoutSeconds">The initial timeout, in seconds, to be applied to the first MyGeotab API call retry attempt.</param>
-        void SetAsyncPolicyWrapForMyGeotabAPICalls(int timeoutSeconds)
+        void SetAsyncPolicyWrapForMyGeotabAPICalls()
         {
             if (asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap == null)
             {
-                // Setup a MyGeotab API call timeout and retry policy wrap.
-                asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap = MyGeotabAPIResilienceHelper.CreateAsyncPolicyWrapForMyGeotabAPICalls<Exception>(timeoutSeconds, (ExceptionHelper)exceptionHelper, logger);
+                // Setup a MyGeotab API call retry policy wrap.
+                asyncMyGeotabAPICallTimeoutAndRetryPolicyWrap = MyGeotabAPIResilienceHelper.CreateAsyncPolicyWrapForMyGeotabAPICalls<Exception>((ExceptionHelper)exceptionHelper, logger);
             }
         }
 

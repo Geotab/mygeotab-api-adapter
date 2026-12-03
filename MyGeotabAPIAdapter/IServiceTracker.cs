@@ -305,7 +305,7 @@ namespace MyGeotabAPIAdapter
         Task<bool> ServiceIsRunningAsync(AdapterService adapterService);
 
         /// <summary>
-        /// Updates the <see cref="T"/> entity associated with the specified <paramref name="adapterService"/> setting its properties with the associated supplied parameter values. Any properties for which null values are supplied will not be updated. 
+        /// Updates the <see cref="T"/> entity associated with the specified <paramref name="adapterService"/> setting its properties with the associated supplied parameter values. Any properties for which null values are supplied will not be updated. The new values are set on the entity before it is written to the database. If the write fails, the entity's previous values are put back before the exception is rethrown. If the write succeeds but the caller's transaction is then rolled back, the entity keeps the new values, which the database no longer holds.
         /// </summary>
         /// <param name="context">The <see cref="AdapterDatabaseUnitOfWorkContext"/> to use.</param>
         /// <param name="adapterService">The <see cref="AdapterService"/> of the <see cref="T"/> entity to be updated.</param>
@@ -315,7 +315,7 @@ namespace MyGeotabAPIAdapter
         Task UpdateDbOServiceTrackingRecordAsync(IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> context, AdapterService adapterService, DateTime? entitiesLastProcessedUtc = null, long? lastProcessedFeedVersion = null);
 
         /// <summary>
-        /// Updates the <see cref="T"/> entity associated with the specified <paramref name="adapterService"/> setting its properties with the associated supplied parameter values. Any properties for which null values are supplied will not be updated.
+        /// Updates the <see cref="T"/> entity associated with the specified <paramref name="adapterService"/> setting its properties with the associated supplied parameter values. Any properties for which null values are supplied will not be updated. The new values are set on the entity before it is written to the database. If the write fails, the entity's previous values are put back before the exception is rethrown. If the write succeeds but the caller's transaction is then rolled back, the entity keeps the new values, which the database no longer holds.
         /// </summary>
         /// <param name="context">The <see cref="AdapterDatabaseUnitOfWorkContext"/> to use.</param>
         /// <param name="adapterService">The <see cref="AdapterService"/> of the <see cref="T"/> entity to be updated.</param>

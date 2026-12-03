@@ -54,6 +54,6 @@ namespace MyGeotabAPIAdapter.Database.Models
         public long Version { get; set; }
 
         [ChangeTracker]
-        public DateTime RecordCreationTimeUtc { get; set; }
+        public DateTime RecordLastChangedUtc { get; set; }
     }
 }

@@ -3,7 +3,9 @@ using NLog;
 using Npgsql;
 using System;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using static MyGeotabAPIAdapter.Database.ConnectionInfo;
 
@@ -19,7 +21,8 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
         DbConnection connection;
         NpgsqlConnection npgsqlConnection;
         SqlConnection sqlConnection;
-        [ThreadStatic] UnitOfWork unitOfWork;
+        readonly Func<DbConnection> testConnectionOpener;
+        UnitOfWork unitOfWork;
 
         /// <inheritdoc/>
         public Databases Database { get; private set; }
@@ -69,18 +72,28 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
             logger.Trace($"{nameof(AdapterDatabaseUnitOfWorkContext)} [Id: {Id}] created.");
         }
 
+        /// <summary>
+        /// *** UNIT TESTING CONSTRUCTOR *** This constructor is designed for unit testing only. It accepts an additional <paramref name="testConnectionOpener"/>, which returns the open <see cref="DbConnection"/> that each <see cref="UnitOfWork"/> is created with, and may return a test class. Under normal operation, that connection is opened through a <see cref="ConnectionProvider"/>, and the other constructor should be used in conjunction with Dependency Injection.
+        /// </summary>
+        /// <param name="connectionInfoContainer">The <see cref="IAdapterDatabaseConnectionInfoContainer"/>, from which the provider type and the timeout are taken.</param>
+        /// <param name="testConnectionOpener">Returns the open <see cref="DbConnection"/> for each new <see cref="UnitOfWork"/>.</param>
+        internal AdapterDatabaseUnitOfWorkContext(IAdapterDatabaseConnectionInfoContainer connectionInfoContainer, Func<DbConnection> testConnectionOpener) : this(connectionInfoContainer)
+        {
+            this.testConnectionOpener = testConnectionOpener;
+        }
+
         /// <inheritdoc/>
         public UnitOfWork CreateUnitOfWork(Databases database)
         {
             var uowOpen = IsUnitOfWorkOpen;
             if (uowOpen)
             {
-                // Wait up to 2 seconds for UnitOfWork disposal to be completed.
-                var currentDateTime = DateTime.UtcNow;
-                var endDelayDateTime = currentDateTime.AddSeconds(2);
-                while (currentDateTime < endDelayDateTime && uowOpen == true)
+                // Wait up to 2 seconds for UnitOfWork disposal to be completed. This method is synchronous, so the thread sleeps
+                // between checks.
+                var waitStopwatch = Stopwatch.StartNew();
+                while (uowOpen == true && waitStopwatch.Elapsed < TimeSpan.FromSeconds(2))
                 {
-                    Task.Delay(25);
+                    Thread.Sleep(25);
                     uowOpen = IsUnitOfWorkOpen;
                 }
 
@@ -243,7 +256,7 @@ namespace MyGeotabAPIAdapter.Database.DataAccess
                 default:
                     throw new NotSupportedException($"The {nameof(Database)} Database is not supported by this method.");
             }
-            connection = await connectionProvider.GetOpenConnectionAsync();
+            connection = testConnectionOpener != null ? testConnectionOpener() : await connectionProvider.GetOpenConnectionAsync();
         }
 
         /// <summary>

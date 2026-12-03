@@ -1,4 +1,5 @@
-﻿using NLog;
+﻿using MyGeotabAPIAdapter.MyAdminAPI;
+using NLog;
 
 namespace MyGeotabAPIAdapter.Configuration
 {
@@ -81,6 +82,11 @@ namespace MyGeotabAPIAdapter.Configuration
         const int DefaultTimeoutSeconds = 30;
         const int MinTimeoutSeconds = 10;
         const int MaxTimeoutSeconds = 10800;
+        // The MyAdmin API helper refuses a call timeout below its minimum (30 seconds), so a lower TimeoutSecondsForDIGTasks
+        // would pass start-up and then fail every MyAdmin lookup and provisioning call. The helper is in this project, so its
+        // minimum is used directly.
+        // DIG API calls take no timeout: their limit is DIGAPIHelper.RequestTimeoutSeconds.
+        const int MinTimeoutSecondsForDIGTasks = MyAdminAPIHelper.MinTimeoutSeconds;
 
         // TelemetryDataService limits:
         /// <summary>
@@ -396,7 +402,7 @@ namespace MyGeotabAPIAdapter.Configuration
 
             // AppSettings:GeneralSettings:
             TimeoutSecondsForDatabaseTasks = configurationHelper.GetConfigKeyValueInt(ArgNameTimeoutSecondsForDatabaseTasks, null, false, MinTimeoutSeconds, MaxTimeoutSeconds, DefaultTimeoutSeconds);
-            TimeoutSecondsForDIGTasks = configurationHelper.GetConfigKeyValueInt(ArgNameTimeoutSecondsForDIGTasks, null, false, MinTimeoutSeconds, MaxTimeoutSeconds, DefaultTimeoutSeconds);
+            TimeoutSecondsForDIGTasks = configurationHelper.GetConfigKeyValueIntClampedToRange(ArgNameTimeoutSecondsForDIGTasks, null, false, MinTimeoutSecondsForDIGTasks, MaxTimeoutSeconds);
 
             // DIGSettings:Services:DeviceProvisioningService:
             EnableDeviceProvisioningService = configurationHelper.GetConfigKeyValueBoolean(ArgNameEnableDeviceProvisioningService);

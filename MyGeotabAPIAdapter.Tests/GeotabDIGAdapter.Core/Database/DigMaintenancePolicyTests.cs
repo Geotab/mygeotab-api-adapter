@@ -285,8 +285,8 @@ namespace MyGeotabAPIAdapter.Tests
 
         // ----------------------------------------------------------------------------------------- Level 2, PostgreSQL
 
-        static DbGdavwStatForLevel2DigMaintenance_PG PgIndex(double bloatRatio, long sizeBytes, string tableName = "DIGInvalidRecords", string indexName = "IX_DIGInvalidRecords_RecordCreationTimeUtc") =>
-            new() { SchemaName = "gda", TableName = tableName, IndexName = indexName, IndexBloatRatio = bloatRatio, IndexSize = sizeBytes };
+        static DbGdavwStatForLevel2DigMaintenance_PG PgIndex(double bloatRatio, long sizeBytes, string tableName = "DIGInvalidRecords", string indexName = "IX_DIGInvalidRecords_RecordCreationTimeUtc", bool measured = true) =>
+            new() { SchemaName = "gda", TableName = tableName, IndexName = indexName, IndexBloatRatio = bloatRatio, IndexSize = sizeBytes, IndexBloatRatioMeasured = measured };
 
         [Fact]
         public void PostgreSQLLevel2_ReindexesABloatedIndex()
@@ -300,6 +300,16 @@ namespace MyGeotabAPIAdapter.Tests
             // A live queue is written by the customer's application, which the maintenance pause does not reach, and a plain
             // REINDEX blocks every writer of the table for the whole rebuild.
             Assert.Equal(DigLevel2Action.ReindexConcurrently, DigMaintenancePolicy.DecideLevel2(PgIndex(0.35, 16384, "Q_GpsRecords", "IX_Q_GpsRecords_PendingWork")));
+        }
+
+        [Theory]
+        [InlineData("DIGInvalidRecords", "IX_DIGInvalidRecords_RecordCreationTimeUtc")]
+        [InlineData("Q_GpsRecords", "IX_Q_GpsRecords_PendingWork")]
+        public void PostgreSQLLevel2_NeverRebuildsAnIndexThatWasNotMeasured(string tableName, string indexName)
+        {
+            // An unmeasured row's ratio is the view's estimate from the catalog, not pgstattuple's measurement, so no
+            // rebuild rests on it, however high it is - for an ordinary table and for a live queue alike.
+            Assert.Equal(DigLevel2Action.None, DigMaintenancePolicy.DecideLevel2(PgIndex(0.9, 16384, tableName, indexName, measured: false)));
         }
 
         [Theory]

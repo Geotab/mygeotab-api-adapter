@@ -1,4 +1,5 @@
 using Dapper.Contrib.Extensions;
+using MyGeotabAPIAdapter;
 using MyGeotabAPIAdapter.Configuration;
 using MyGeotabAPIAdapter.Database;
 using MyGeotabAPIAdapter.Database.DataAccess;
@@ -10,7 +11,7 @@ using MyGeotabAPIAdapter.Logging;
 using MyGeotabAPIAdapter.Models;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System.Reflection;
 
 namespace GeotabDIGAdapter.Services
@@ -37,9 +38,10 @@ namespace GeotabDIGAdapter.Services
         string DefaultErrorMessagePrefix { get => $"{CurrentClassName} process caught an exception"; }
 
         // Polly-related items:
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         readonly IDIGAdapterConfiguration adapterConfiguration;
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames;
         readonly IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment;
         readonly IBackgroundServiceAwaiter<DeviceSubscriptionService> awaiter;
@@ -77,6 +79,7 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         public DeviceSubscriptionService(
             IDIGAdapterConfiguration adapterConfiguration,
+            IAdapterStopTokens adapterStopTokens,
             IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames,
             IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment,
             IBackgroundServiceAwaiter<DeviceSubscriptionService> awaiter,
@@ -92,6 +95,7 @@ namespace GeotabDIGAdapter.Services
             IDbGdaQDeviceSubscriptionDbGdaStgDeviceSubscriptionEntityMapper dbGdaQDeviceSubscriptionDbGdaStgDeviceSubscriptionEntityMapper)
         {
             this.adapterConfiguration = adapterConfiguration;
+            this.adapterStopTokens = adapterStopTokens;
             this.digAdapterDatabaseObjectNames = digAdapterDatabaseObjectNames;
             this.adapterEnvironment = adapterEnvironment;
             this.awaiter = awaiter;
@@ -274,20 +278,24 @@ namespace GeotabDIGAdapter.Services
         /// <returns></returns>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // The adapter's shared stop signal ends this service's waits and retries as soon as the adapter begins to stop,
+            // whichever service the host stops first (see IAdapterStopTokens). Everything below uses the linked token.
+            using var stopTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, adapterStopTokens.Stopping);
+            var stopToken = stopTokenSource.Token;
             var delayTimeSpan = TimeSpan.FromSeconds(adapterConfiguration.DeviceSubscriptionServiceIntervalSeconds);
 
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stopToken.IsCancellationRequested)
             {
-                await PrepareForExecutionAsync(stoppingToken);
+                await PrepareForExecutionAsync(stopToken);
 
                 try
                 {
-                    var result = await ExecuteIterationBusinessLogicAsync(stoppingToken);
+                    var result = await ExecuteIterationBusinessLogicAsync(stopToken);
 
                     if (result.ShouldThrottle(ExecutionThrottleEngagingRecordCount))
                     {
                         await awaiter.WaitForConfiguredIntervalAsync(
-                            delayTimeSpan, DelayIntervalType.Wait, stoppingToken);
+                            delayTimeSpan, DelayIntervalType.Wait, stopToken);
                     }
                 }
                 catch (OperationCanceledException)
@@ -328,7 +336,7 @@ namespace GeotabDIGAdapter.Services
                 // updated to show that the service is operating. The overload WITHOUT metrics is used deliberately:
                 // the metrics overload assigns the batch size rather than accumulating it, so calling it here would
                 // zero the last real batch's size one iteration later and destroy the only per-batch signal there is.
-                await UpdateServiceTrackingRecordAsync();
+                await UpdateServiceTrackingRecordAsync(stoppingToken);
 
                 return new BatchProcessingResult
                 {
@@ -342,7 +350,7 @@ namespace GeotabDIGAdapter.Services
 
             var result = await ApplySubscriptionInstructionsAsync(dbGdaQDeviceSubscriptions, stoppingToken);
 
-            await UpdateServiceTrackingRecordAsync(result.TotalCount, result.SuccessCount, result.FailureCount);
+            await UpdateServiceTrackingRecordAsync(result.TotalCount, result.SuccessCount, result.FailureCount, stoppingToken);
 
             if (result.FailureCount > 0)
             {
@@ -365,7 +373,7 @@ namespace GeotabDIGAdapter.Services
         /// <returns></returns>
         async Task<IEnumerable<DbGdaQDeviceSubscription>> GetBatchOfSubscriptionInstructionsAsync(CancellationToken cancellationToken)
         {
-            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 var repo = new BaseRepository<DbGdaQDeviceSubscription>(adapterContext);
@@ -383,7 +391,7 @@ namespace GeotabDIGAdapter.Services
                 };
 
                 return await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>
@@ -395,7 +403,7 @@ namespace GeotabDIGAdapter.Services
         /// <returns></returns>
         async Task SweepStaleStagingBatchesAsync(CancellationToken cancellationToken)
         {
-            var sweptBatches = await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            var sweptBatches = await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 var repo = new BaseRepository<StagingBatchIdentifier>(adapterContext);
@@ -404,7 +412,7 @@ namespace GeotabDIGAdapter.Services
                 var parameters = new { adapterConfiguration.StaleStagingBatchMinutes };
 
                 return await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationToken);
 
             var sweptBatchList = sweptBatches.ToList();
             if (sweptBatchList.Count == 0)
@@ -480,7 +488,7 @@ namespace GeotabDIGAdapter.Services
             // see these rows until they are committed; see the remarks on this method.
             if (stagingRecords.Count != 0)
             {
-                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                 {
                     using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                     using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -492,17 +500,23 @@ namespace GeotabDIGAdapter.Services
 
                         await adapterUOW.CommitAsync();
                     }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        // The adapter is stopping: not a failure to log.
+                        await adapterUOW.RollBackAsync();
+                        throw;
+                    }
                     catch (Exception ex)
                     {
                         exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                         await adapterUOW.RollBackAsync();
                         throw;
                     }
-                }, new Context());
+                }, new Context(), cancellationToken);
             }
 
             // Transaction 2 of 2 - merge, record rejections, and clear the claimed records from the queue.
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -631,13 +645,19 @@ namespace GeotabDIGAdapter.Services
 
                     logger.Debug($"Persisted batch {batchId}: {stagingRecords.Count} staged, {failedRecords.Count} failed, {dbGdaQDeviceSubscriptions.Count} deleted from queue.");
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
 
             if (stagedRowsFound != null)
             {
@@ -837,17 +857,24 @@ namespace GeotabDIGAdapter.Services
         /// <summary>
         /// Updates the <see cref="DbGdaOServiceTracking"/> record associated with the <see cref="DeviceSubscriptionService"/> service to show that the service is running.
         /// </summary>
+        /// <param name="cancellationToken">Ends the write, its retries, and the read of the service tracking record that precedes it.</param>
         /// <returns></returns>
-        async Task UpdateServiceTrackingRecordAsync()
+        async Task UpdateServiceTrackingRecordAsync(CancellationToken cancellationToken)
         {
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 try
                 {
                     await serviceTracker.UpdateDbOServiceTrackingRecordAsync(
-                        adapterContext, DIGAdapterService.DeviceSubscriptionService, DateTime.UtcNow);
+                        adapterContext, DIGAdapterService.DeviceSubscriptionService, DateTime.UtcNow, cancellationToken: cancellationToken);
                     await adapterUOW.CommitAsync();
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -855,7 +882,7 @@ namespace GeotabDIGAdapter.Services
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>
@@ -864,10 +891,11 @@ namespace GeotabDIGAdapter.Services
         /// <param name="totalCount">The total number of records processed in the batch.</param>
         /// <param name="successCount">The number of successfully processed records.</param>
         /// <param name="failureCount">The number of failed records.</param>
+        /// <param name="cancellationToken">Ends the write's retries.</param>
         /// <returns></returns>
-        async Task UpdateServiceTrackingRecordAsync(int totalCount, int successCount, int failureCount)
+        async Task UpdateServiceTrackingRecordAsync(int totalCount, int successCount, int failureCount, CancellationToken cancellationToken)
         {
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 try
@@ -883,7 +911,7 @@ namespace GeotabDIGAdapter.Services
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>

@@ -64,18 +64,21 @@ namespace MyGeotabAPIAdapter.Database.Models
         public long? LastProcessedFeedVersion { get; set; }
 
         /// <summary>
-        /// The size of the last processed batch.
+        /// The size of the last processed batch. Read with the record, but never written from it: see <see cref="SuccessCount"/>.
         /// </summary>
+        [Write(false)]
         public int? LastBatchSize { get; set; }
 
         /// <summary>
-        /// Cumulative count of successfully processed records.
+        /// Cumulative count of successfully processed records. Read with the record, but never written from it. Only the service tracker's metrics write sets the batch metrics, adding each batch's counts to the totals that the database holds. A record written whole, by any other tracking write, would otherwise save the totals of a cached copy, which can be older than the database's and would undo the batches committed since.
         /// </summary>
+        [Write(false)]
         public long? SuccessCount { get; set; }
 
         /// <summary>
-        /// Cumulative count of failed records.
+        /// Cumulative count of failed records. Read with the record, but never written from it: see <see cref="SuccessCount"/>.
         /// </summary>
+        [Write(false)]
         public long? FailureCount { get; set; }
 
         [ChangeTracker]

@@ -31,7 +31,7 @@ namespace MyGeotabAPIAdapter.GeotabObjectMappers
                 DriverId = driverId,
                 DrivingDuration = entityToMapTo.DrivingDuration,
                 EngineHours = entityToMapTo.EngineHours,
-                EntityStatus = (int)Common.DatabaseRecordStatus.Active, // Set to Active by default. Database logic will handle setting to inactive if necessary (i.e. for detected deletions on the MYG side).
+                EntityStatus = (int)Common.DatabaseRecordStatus.Active, // Always Active in staging. spMerge_stg_Trips2 doesn't copy it: it sets Trips2.EntityStatus from DeletedDateTime (mapped above), Deleted when the trip was deleted on the MYG side and Active otherwise.
                 GeotabId = entityToMapTo.Id.ToString(),
                 IdlingDuration = entityToMapTo.IdlingDuration,
                 MaximumSpeed = entityToMapTo.MaximumSpeed,

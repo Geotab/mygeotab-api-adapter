@@ -135,9 +135,20 @@ namespace GeotabDIGAdapter
         /// <inheritdoc/>
         public void HandleException(Exception exception, NLogLogLevelName logLevel)
         {
+            // The login-failed exceptions are subtypes of the connection exceptions, so they are tested first. A login that
+            // has given up is not an outage the Orchestrator can wait out by logging in every few seconds: it logs in again
+            // only at the pace of the login back-off.
             if (exception is AdapterDatabaseConnectionException)
             {
                 SetStateReason(StateReason.AdapterDatabaseNotAvailable, true);
+            }
+            else if (exception is DIGLoginFailedException)
+            {
+                SetStateReason(StateReason.DIGLoginFailed, true);
+            }
+            else if (exception is MyAdminLoginFailedException)
+            {
+                SetStateReason(StateReason.MyAdminLoginFailed, true);
             }
             else if (exception is MyGeotabConnectionException)
             {

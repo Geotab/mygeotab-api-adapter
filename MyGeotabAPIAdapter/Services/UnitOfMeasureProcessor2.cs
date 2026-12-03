@@ -9,7 +9,7 @@ using MyGeotabAPIAdapter.Logging;
 using MyGeotabAPIAdapter.MyGeotabAPI;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -28,9 +28,10 @@ namespace MyGeotabAPIAdapter.Services
 
         // Polly-related items:
         const int MaxRetries = 10;
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         readonly IAdapterConfiguration adapterConfiguration;
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment;
         readonly IBackgroundServiceAwaiter<UnitOfMeasureProcessor2> awaiter;
         readonly IExceptionHelper exceptionHelper;
@@ -45,8 +46,10 @@ namespace MyGeotabAPIAdapter.Services
         /// <summary>
         /// Initializes a new instance of the <see cref="UnitOfMeasureProcessor2"/> class.
         /// </summary>
-        public UnitOfMeasureProcessor2(IAdapterConfiguration adapterConfiguration, IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment, IBackgroundServiceAwaiter<UnitOfMeasureProcessor2> awaiter, IExceptionHelper exceptionHelper, IMyGeotabAPIHelper myGeotabAPIHelper, IServiceTracker<DbOServiceTracking2> serviceTracker, IStateMachine2<DbMyGeotabVersionInfo2> stateMachine, IGenericGeotabObjectCacher<UnitOfMeasure> unitOfMeasureGeotabObjectCacher, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext)
+        public UnitOfMeasureProcessor2(IAdapterConfiguration adapterConfiguration, IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment, IBackgroundServiceAwaiter<UnitOfMeasureProcessor2> awaiter, IExceptionHelper exceptionHelper, IMyGeotabAPIHelper myGeotabAPIHelper, IServiceTracker<DbOServiceTracking2> serviceTracker, IStateMachine2<DbMyGeotabVersionInfo2> stateMachine, IGenericGeotabObjectCacher<UnitOfMeasure> unitOfMeasureGeotabObjectCacher, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext, IAdapterStopTokens adapterStopTokens)
         {
+            ArgumentNullException.ThrowIfNull(adapterStopTokens);
+            this.adapterStopTokens = adapterStopTokens;
             this.adapterConfiguration = adapterConfiguration;
             this.adapterEnvironment = adapterEnvironment;
             this.awaiter = awaiter;
@@ -70,19 +73,29 @@ namespace MyGeotabAPIAdapter.Services
         /// <returns></returns>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // The adapter's shared stop signal ends this service's waits and retries as soon as the adapter begins to stop,
+            // whichever service the host stops first (see IAdapterStopTokens). The linked token goes to the waits and the loop
+            // only: a database command already running keeps its own token and is left to finish. A stop's cancellation is
+            // rethrown below as itself, not as a failure.
+            using var stopTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, adapterStopTokens.Stopping);
+            var stopToken = stopTokenSource.Token;
+
             MethodBase methodBase = MethodBase.GetCurrentMethod();
             var delayTimeSpan = TimeSpan.FromMinutes(adapterConfiguration.UnitOfMeasureCacheUpdateIntervalMinutes);
 
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stopToken.IsCancellationRequested)
             {
                 // Wait if necessary.
                 var prerequisiteServices = new List<AdapterService> 
                 { 
                     AdapterService.DatabaseMaintenanceService2 
                 };
-                await awaiter.WaitForPrerequisiteServicesIfNeededAsync(prerequisiteServices, stoppingToken);
-                await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stoppingToken);
-                await awaiter.WaitForConnectivityRestorationIfNeededAsync(stoppingToken);
+                await awaiter.WaitForPrerequisiteServicesIfNeededAsync(prerequisiteServices, stopToken);
+                await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stopToken);
+                await awaiter.WaitForConnectivityRestorationIfNeededAsync(stopToken);
+
+                // The awaiter's waits return at a stop without throwing: start no iteration after one.
+                stopToken.ThrowIfCancellationRequested();
 
                 try
                 {
@@ -94,6 +107,12 @@ namespace MyGeotabAPIAdapter.Services
                     }
 
                     logger.Trace($"Completed iteration of {methodBase.ReflectedType.Name}.{methodBase.Name}");
+                }
+                catch (OperationCanceledException ex) when (AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
+                {
+                    // The adapter is stopping: not a failure, so the cancellation is rethrown as itself and the service ends cancelled.
+                    logger.Warn($"{CurrentClassName} process cancelled.");
+                    throw;
                 }
                 catch (OperationCanceledException)
                 {
@@ -119,7 +138,7 @@ namespace MyGeotabAPIAdapter.Services
                 }
 
                 // Add a delay equivalent to the configured interval.
-                await awaiter.WaitForConfiguredIntervalAsync(delayTimeSpan, DelayIntervalType.Update, stoppingToken);
+                await awaiter.WaitForConfiguredIntervalAsync(delayTimeSpan, DelayIntervalType.Update, stopToken);
             }
         }
 

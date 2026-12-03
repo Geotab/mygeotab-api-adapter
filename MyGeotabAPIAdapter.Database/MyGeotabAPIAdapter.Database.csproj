@@ -7,18 +7,20 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Dapper" Version="2.1.79" />
+    <PackageReference Include="Dapper" Version="2.1.100" />
     <PackageReference Include="FastMember" Version="1.5.0" />
-    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.0.2" />
-    <PackageReference Include="Microsoft.VisualStudio.Threading" Version="18.7.23" />
-    <PackageReference Include="NLog.Extensions.Logging" Version="6.2.0" />
-    <PackageReference Include="Npgsql" Version="10.0.3" />
-    <PackageReference Include="Polly" Version="8.7.0" />
-    <!-- Microsoft.Data.SqlClient 7.0.2 only asks for System.Security.Cryptography.Pkcs 9.0.13 or later, and NuGet resolves
-         the lowest allowed version, which is affected by CVE-2026-84008 and CVE-2026-70162. This direct reference lifts every
-         project that uses this library to a fixed version. It can be removed once the referenced SqlClient itself asks for
-         a fixed Pkcs version (9.0.21 or later on its net9.0 dependency group, which net10.0 uses). -->
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
+    <PackageReference Include="Microsoft.VisualStudio.Threading" Version="18.12.1" />
+    <PackageReference Include="NLog.Extensions.Logging" Version="6.3.0" />
+    <PackageReference Include="Npgsql" Version="11.0.0" />
+    <PackageReference Include="Polly" Version="8.9.1" />
+    <!-- Microsoft.Data.SqlClient 7.0.2 only asked for System.Security.Cryptography.Pkcs 9.0.13 or later, and NuGet resolves
+         the lowest allowed version, which is affected by CVE-2026-84008 and CVE-2026-70162. This direct reference lifted every
+         project that uses this library to a fixed version. The SqlClient referenced now, 7.1.2, asks for Pkcs 9.0.21 on its
+         net9.0 dependency group (the one net10.0 uses), a fixed version, so the reference is no longer needed for that. It
+         stays because removing it would take every project from Pkcs 11.0.0 back to 9.0.21, a change to the package graph
+         that needs its own check. -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="11.0.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -32,6 +34,11 @@
     <ProjectReference Include="..\MyGeotabAPIAdapter.Helpers\MyGeotabAPIAdapter.Helpers.csproj" />
     <ProjectReference Include="..\MyGeotabAPIAdapter.Logging\MyGeotabAPIAdapter.Logging.csproj" />
     <ProjectReference Include="..\MyGeotabAPIAdapter.MyGeotabAPI\MyGeotabAPIAdapter.MyGeotabAPI.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Allows the test project to exercise internal members such as UnitOfWork's unit testing constructor. -->
+    <InternalsVisibleTo Include="MyGeotabAPIAdapter.Tests" />
   </ItemGroup>
 
 </Project>

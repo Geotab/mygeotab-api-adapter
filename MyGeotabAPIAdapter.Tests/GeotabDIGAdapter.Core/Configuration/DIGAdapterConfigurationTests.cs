@@ -39,6 +39,8 @@ namespace MyGeotabAPIAdapter.Tests
         const string ArgNameEnableLevel2DigMaintenanceWindow = "DIGSettings:Services:DatabaseMaintenanceService:EnableLevel2DigMaintenanceWindow";
         const string ArgNameLevel2DigMaintenanceWindowStartTimeUtc = "DIGSettings:Services:DatabaseMaintenanceService:Level2DigMaintenanceWindowStartTimeUTC";
         const string ArgNameLevel2DigMaintenanceWindowMaxMinutes = "DIGSettings:Services:DatabaseMaintenanceService:Level2DigMaintenanceWindowMaxMinutes";
+        const string ArgNameTimeoutSecondsForDatabaseTasks = "AppSettings:GeneralSettings:TimeoutSecondsForDatabaseTasks";
+        const string ArgNameTimeoutSecondsForDIGTasks = "AppSettings:GeneralSettings:TimeoutSecondsForDIGTasks";
 
         /// <summary>
         /// A complete and internally consistent pure-OEM configuration: every setting read with a
@@ -584,6 +586,76 @@ namespace MyGeotabAPIAdapter.Tests
             {
                 Assert.True(ceiling.Value <= byte.MaxValue, $"{ceiling.Key} ({ceiling.Value}) exceeds {byte.MaxValue}, the largest value the RetryCount column can hold. Widen RetryCount on every queue table and model first.");
             }
+        }
+
+        [Theory]
+        [InlineData("30", 30)]
+        [InlineData("3600", 3600)]
+        [InlineData("10800", 10800)]
+        public void TimeoutSecondsForDIGTasks_FromThirtyToTenThousandEightHundred_IsAcceptedUnchanged(string configuredValue, int expectedValue)
+        {
+            var settings = BuildRequiredSettings();
+            settings[ArgNameTimeoutSecondsForDIGTasks] = configuredValue;
+
+            Assert.Equal(expectedValue, BuildConfiguration(settings).TimeoutSecondsForDIGTasks);
+        }
+
+        [Theory]
+        // The MyAdmin API helper refuses a call timeout below 30 seconds: a lower value used to pass start-up and then fail
+        // every MyAdmin and DIG API call. (DIG API calls no longer take a timeout.)
+        [InlineData("29", 30)]
+        [InlineData("10", 30)]
+        [InlineData("10801", 10800)]
+        [InlineData("14400", 10800)]
+        public void TimeoutSecondsForDIGTasks_OutsideThirtyToTenThousandEightHundred_IsSetToTheNearestBoundWithAWarning(string configuredValue, int expectedValue)
+        {
+            var settings = BuildRequiredSettings();
+            settings[ArgNameTimeoutSecondsForDIGTasks] = configuredValue;
+            using var capture = new LogLineCapture(typeof(ConfigurationHelper));
+
+            var adapterConfiguration = BuildConfiguration(settings);
+
+            Assert.Equal(expectedValue, adapterConfiguration.TimeoutSecondsForDIGTasks);
+            Assert.Contains(capture.Lines, line => line.StartsWith("WARN|")
+                && line.Contains($"The value of '{configuredValue}' provided for the '{ArgNameTimeoutSecondsForDIGTasks}' configuration item")
+                && line.Contains($"will be set to '{expectedValue}', the nearest allowed value."));
+        }
+
+        [Fact]
+        public void TimeoutSecondsForDIGTasksFloor_IsTheMyAdminAPIHelpersMinimum()
+        {
+            // The floor exists so that every value the configuration accepts is one the MyAdmin API helper accepts. DIG API
+            // calls take no timeout.
+            var settings = BuildRequiredSettings();
+            settings[ArgNameTimeoutSecondsForDIGTasks] = "1";
+
+            var floor = BuildConfiguration(settings).TimeoutSecondsForDIGTasks;
+
+            Assert.Equal(MyGeotabAPIAdapter.MyAdminAPI.MyAdminAPIHelper.MinTimeoutSeconds, floor);
+            Assert.Equal(30, floor);
+        }
+
+        [Theory]
+        // Guards the shared minimum of 10 against being raised along with the DIG setting's.
+        [InlineData("10", 10)]
+        [InlineData("10800", 10800)]
+        public void TimeoutSecondsForDatabaseTasks_FromTenToTenThousandEightHundred_IsAcceptedUnchanged(string configuredValue, int expectedValue)
+        {
+            var settings = BuildRequiredSettings();
+            settings[ArgNameTimeoutSecondsForDatabaseTasks] = configuredValue;
+
+            Assert.Equal(expectedValue, BuildConfiguration(settings).TimeoutSecondsForDatabaseTasks);
+        }
+
+        [Theory]
+        [InlineData("9")]
+        [InlineData("10801")]
+        public void TimeoutSecondsForDatabaseTasks_OutsideTenToTenThousandEightHundred_StillTakesTheDefault(string configuredValue)
+        {
+            var settings = BuildRequiredSettings();
+            settings[ArgNameTimeoutSecondsForDatabaseTasks] = configuredValue;
+
+            Assert.Equal(30, BuildConfiguration(settings).TimeoutSecondsForDatabaseTasks);
         }
     }
 }

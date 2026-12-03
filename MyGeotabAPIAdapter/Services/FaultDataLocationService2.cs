@@ -12,7 +12,7 @@ using MyGeotabAPIAdapter.Helpers;
 using MyGeotabAPIAdapter.Logging;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -35,11 +35,12 @@ namespace MyGeotabAPIAdapter.Services
 
         // Polly-related items:
         const int MaxRetries = 10;
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         readonly IBaseRepository<DbFaultData2WithLagLeadLongLat> dbFaultData2WithLagLeadLongLatRepo;
 
         readonly IAdapterConfiguration adapterConfiguration;
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IAdapterDatabaseObjectNames adapterDatabaseObjectNames;
         readonly IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment;
         readonly IBackgroundServiceAwaiter<FaultDataLocationService2> awaiter;
@@ -53,14 +54,18 @@ namespace MyGeotabAPIAdapter.Services
         readonly IStateMachine2<DbMyGeotabVersionInfo2> stateMachine;
         readonly Logger logger = LogManager.GetCurrentClassLogger();
         readonly IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext;
+        readonly IGcapBatchManifestRecorder gcapBatchManifestRecorder;
+        readonly IGcapWriterStatusReporter gcapWriterStatusReporter;
 
         /// <summary>
         /// The last time a call was initiated to retrieve a batch of DbFaultData2 records for processing.
         /// </summary>
         DateTime DbFaultData2BatchLastRetrievedUtc { get; set; }
 
-        public FaultDataLocationService2(IAdapterConfiguration adapterConfiguration, IAdapterDatabaseObjectNames adapterDatabaseObjectNames, IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment, IBackgroundServiceAwaiter<FaultDataLocationService2> awaiter, IDateTimeHelper dateTimeHelper, IExceptionHelper exceptionHelper, IGenericEntityPersister<DbFaultDataLocation2> dbFaultDataLocation2EntityPersister, IGeospatialHelper geospatialHelper, ILocationInterpolator locationInterpolator, IMessageLogger messageLogger, IServiceTracker<DbOServiceTracking2> serviceTracker, IStateMachine2<DbMyGeotabVersionInfo2> stateMachine, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext)
+        public FaultDataLocationService2(IAdapterConfiguration adapterConfiguration, IAdapterDatabaseObjectNames adapterDatabaseObjectNames, IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment, IBackgroundServiceAwaiter<FaultDataLocationService2> awaiter, IDateTimeHelper dateTimeHelper, IExceptionHelper exceptionHelper, IGenericEntityPersister<DbFaultDataLocation2> dbFaultDataLocation2EntityPersister, IGeospatialHelper geospatialHelper, ILocationInterpolator locationInterpolator, IMessageLogger messageLogger, IServiceTracker<DbOServiceTracking2> serviceTracker, IStateMachine2<DbMyGeotabVersionInfo2> stateMachine, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext, IGcapBatchManifestRecorder gcapBatchManifestRecorder, IGcapWriterStatusReporter gcapWriterStatusReporter, IAdapterStopTokens adapterStopTokens)
         {
+            ArgumentNullException.ThrowIfNull(adapterStopTokens);
+            this.adapterStopTokens = adapterStopTokens;
             this.adapterConfiguration = adapterConfiguration;
             this.adapterDatabaseObjectNames = adapterDatabaseObjectNames;
             this.adapterEnvironment = adapterEnvironment;
@@ -77,6 +82,8 @@ namespace MyGeotabAPIAdapter.Services
             dbFaultData2WithLagLeadLongLatRepo = new BaseRepository<DbFaultData2WithLagLeadLongLat>(adapterContext);
 
             this.adapterContext = adapterContext;
+            this.gcapBatchManifestRecorder = gcapBatchManifestRecorder;
+            this.gcapWriterStatusReporter = gcapWriterStatusReporter;
             logger.Debug($"{nameof(AdapterDatabaseUnitOfWorkContext)} [Id: {adapterContext.Id}] associated with {CurrentClassName}.");
 
             // Setup a database transaction retry policy.
@@ -103,20 +110,27 @@ namespace MyGeotabAPIAdapter.Services
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // The adapter's shared stop signal ends this service's waits and retries as soon as the adapter begins to stop,
+            // whichever service the host stops first (see IAdapterStopTokens). The linked token goes to the waits, the loop and
+            // the retry policies only: a database command already running keeps its own token and is left to finish. A stop's
+            // cancellation passes the catches in the policies' actions unlogged and is rethrown below as itself, not as a failure.
+            using var stopTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, adapterStopTokens.Stopping);
+            var stopToken = stopTokenSource.Token;
+
             MethodBase methodBase = MethodBase.GetCurrentMethod();
 
             var lastPollTimeForLongLatUpdates = DateTime.MinValue;
 
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stopToken.IsCancellationRequested)
             {
                 // Wait if necessary.
                 var prerequisiteServices = new List<AdapterService> 
                 {
                     AdapterService.DatabaseMaintenanceService2
                 };
-                await awaiter.WaitForPrerequisiteServicesIfNeededAsync(prerequisiteServices, stoppingToken);
-                await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stoppingToken);
-                await awaiter.WaitForConnectivityRestorationIfNeededAsync(stoppingToken);
+                await awaiter.WaitForPrerequisiteServicesIfNeededAsync(prerequisiteServices, stopToken);
+                await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stopToken);
+                await awaiter.WaitForConnectivityRestorationIfNeededAsync(stopToken);
 
                 // If configured to operate on a schedule and the present time is currently outside of an operating window, delay until the next daily start time.
                 if (adapterConfiguration.FaultDataLocationServiceOperationMode == OperationMode.Scheduled)
@@ -127,21 +141,24 @@ namespace MyGeotabAPIAdapter.Services
                         DateTime nextScheduledStartTimeUTC = DateTime.UtcNow.Add(timeSpanToNextDailyStartTimeUTC);
                         messageLogger.LogScheduledServicePause(CurrentClassName, adapterConfiguration.FaultDataLocationServiceDailyStartTimeUTC.TimeOfDay, adapterConfiguration.FaultDataLocationServiceDailyRunTimeSeconds, nextScheduledStartTimeUTC);
 
-                        await Task.Delay(timeSpanToNextDailyStartTimeUTC, stoppingToken);
+                        await awaiter.WaitForDelayAsync(timeSpanToNextDailyStartTimeUTC, "until its next scheduled start", stopToken);
 
                         DateTime nextScheduledPauseTimeUTC = DateTime.UtcNow.Add(TimeSpan.FromSeconds(adapterConfiguration.FaultDataLocationServiceDailyRunTimeSeconds));
                         messageLogger.LogScheduledServiceResumption(CurrentClassName, adapterConfiguration.FaultDataLocationServiceDailyStartTimeUTC.TimeOfDay, adapterConfiguration.FaultDataLocationServiceDailyRunTimeSeconds, nextScheduledPauseTimeUTC);
                     }
                 }
 
-                await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stoppingToken);
+                await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stopToken);
 
                 // Abort if waiting for connectivity restoration.
                 if (stateMachine.CurrentState == State.Waiting)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
+                    await Task.Delay(TimeSpan.FromSeconds(1), stopToken);
                     continue;
                 }
+
+                // The awaiter's waits return at a stop without throwing: start no iteration after one.
+                stopToken.ThrowIfCancellationRequested();
 
                 try
                 {
@@ -170,18 +187,18 @@ namespace MyGeotabAPIAdapter.Services
 
                             // Execute the stored procedure / function to get a batch of DbFaultData2WithLagLeadLongLats.
                             IEnumerable<DbFaultData2WithLagLeadLongLat> dbFaultData2WithLagLeadLongLats = null;
-                            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                             {
                                 try
                                 {
                                     dbFaultData2WithLagLeadLongLats = await dbFaultData2WithLagLeadLongLatRepo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
                                 }
-                                catch (Exception ex)
+                                catch (Exception ex) when (!AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
                                 {
                                     exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                                     throw;
                                 }
-                            }, new Context());
+                            }, new Context(), stopToken);
 
                             lastBatchRecordCount = dbFaultData2WithLagLeadLongLats.Count();
 
@@ -189,7 +206,9 @@ namespace MyGeotabAPIAdapter.Services
                             {
                                 // Process the batch of DbFaultData2WithLagLeadLongLats.
                                 List<DbFaultDataLocation2> dbFaultDataLocation2s = new();
-                                var updateDateTime = DateTime.UtcNow;
+                                // A whole microsecond, which every supported database stores exactly, so that the rows keep the value this service wrote; the Cloud Analytics Publisher
+                                // finds an update's rows by it.
+                                var updateDateTime = GcapTimeWidening.FloorToMicrosecond(DateTime.UtcNow);
                                 foreach (var dbFaultData2WithLagLeadLongLat in dbFaultData2WithLagLeadLongLats)
                                 {
                                     // Create new DbFaultDataLocation2 object.
@@ -236,12 +255,12 @@ namespace MyGeotabAPIAdapter.Services
                                     {
                                         if (dbFaultData2WithLagLeadLongLat.FaultDataDateTime < dbFaultData2WithLagLeadLongLat.LogRecords2MinDateTime)
                                         {
-                                            // The DateTime of the subject FaultData2 record is older than the DateTime of any LogRecordT records. It is highly unlikely that new LogRecords with older dates will come-in, since the adapter only moves forward in time once started. 
+                                            // The DateTime of the subject FaultData2 record is older than the first LogRecords2 record, from the oldest unprocessed FaultData2 record on, of every Device with unprocessed FaultData2 records. It is highly unlikely that new LogRecords with older dates will come-in, since the adapter only moves forward in time once started. 
                                             dbFaultDataLocation2.LongLatReason = (byte?)LocationInterpolationResultReason.TargetEntityDateTimeBelowMinDbLogRecord2DateTime;
                                         }
                                         else if (dbFaultData2WithLagLeadLongLat.FaultDataDateTime < dbFaultData2WithLagLeadLongLat.DeviceLogRecords2MinDateTime)
                                         {
-                                            // The DateTime of the subject FaultData2 record is older than the DateTime of any LogRecordT records for the associated Device. It is highly unlikely that new LogRecords with older dates will come-in, since the adapter only moves forward in time once started. 
+                                            // The DateTime of the subject FaultData2 record is older than the associated Device's first LogRecords2 record from the oldest unprocessed FaultData2 record (of any Device) on. It is highly unlikely that new LogRecords with older dates will come-in, since the adapter only moves forward in time once started. 
                                             dbFaultDataLocation2.LongLatReason = (byte?)LocationInterpolationResultReason.TargetEntityDateTimeBelowMinDbLogRecord2DateTimeForDevice;
                                         }
                                         else
@@ -253,22 +272,42 @@ namespace MyGeotabAPIAdapter.Services
                                     dbFaultDataLocation2s.Add(dbFaultDataLocation2);
                                 }
 
+                                // Cloud Analytics Publisher batch manifest: with the switch on, the update's intent is recorded on a connection of its own and committed before the update
+                                // starts, so that it is durable whenever the update commits.
+                                if (adapterConfiguration.EnableBatchManifest == true)
+                                {
+                                    var manifestKeys = GcapTimeRange.Of(dbFaultDataLocation2s, entity => entity.DateTime).Value;
+                                    var manifestEntry = GcapManifestEntry.ForLocationIntent(GcapStreamCatalog.GetByTableName("FaultDataLocations2"), dbFaultDataLocation2s.Count, updateDateTime, manifestKeys.Min, manifestKeys.Max);
+                                    await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
+                                    {
+                                        try
+                                        {
+                                            await gcapBatchManifestRecorder.RecordLocationIntentAsync(adapterContext, manifestEntry);
+                                        }
+                                        catch (Exception ex) when (!AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
+                                        {
+                                            exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
+                                            throw;
+                                        }
+                                    }, new Context(), stopToken);
+                                }
+
                                 // Persist dbFaultDataLocation2s without using a transaction to avoid contention with other services. There is no real risk of data inconsistency in this case, since any DbFaultData2 records that are not processed during the current iteration will be picked up during the next iteration. While a UOW (transaction) is not used, a retry policy is still used to ensure that the database operations are retried in case of transient errors such as deadlocks. 
-                                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                                 {
                                     try
                                     {
                                         await dbFaultDataLocation2EntityPersister.PersistEntitiesToDatabaseAsync(adapterContext, dbFaultDataLocation2s, cancellationTokenSource, Logging.LogLevel.Info, true, true);
                                     }
-                                    catch (Exception ex)
+                                    catch (Exception ex) when (!AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
                                     {
                                         exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                                         throw;
                                     }
-                                }, new Context());
+                                }, new Context(), stopToken);
 
                                 // Persist changes to database. Run tasks in parallel.
-                                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                                 {
                                     using (var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase))
                                     {
@@ -285,14 +324,14 @@ namespace MyGeotabAPIAdapter.Services
                                             await adapterUOW.CommitAsync();
                                             processorTrackingInfoUpdated = true;
                                         }
-                                        catch (Exception ex)
+                                        catch (Exception ex) when (!AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
                                         {
                                             exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                                             await adapterUOW.RollBackAsync();
                                             throw;
                                         }
                                     }
-                                }, new Context());
+                                }, new Context(), stopToken);
                             }
                             else
                             {
@@ -303,7 +342,7 @@ namespace MyGeotabAPIAdapter.Services
                         // Update processor tracking info if not already done.
                         if (processorTrackingInfoUpdated == false)
                         {
-                            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                             {
                                 using (var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase))
                                 {
@@ -312,14 +351,14 @@ namespace MyGeotabAPIAdapter.Services
                                         await serviceTracker.UpdateDbOServiceTrackingRecordAsync(adapterContext, AdapterService.FaultDataLocationService2, DbFaultData2BatchLastRetrievedUtc);
                                         await adapterUOW.CommitAsync();
                                     }
-                                    catch (Exception ex)
+                                    catch (Exception ex) when (!AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
                                     {
                                         exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                                         await adapterUOW.RollBackAsync();
                                         throw;
                                     }
                                 }
-                            }, new Context());
+                            }, new Context(), stopToken);
                         }
 
                         // Throttle if necessary.
@@ -328,7 +367,7 @@ namespace MyGeotabAPIAdapter.Services
                             lastPollTimeForLongLatUpdates = DateTime.UtcNow;
                             var delayTimeSpan = TimeSpan.FromSeconds(adapterConfiguration.FaultDataLocationServiceExecutionIntervalSeconds);
                             logger.Info($"{CurrentClassName} pausing for {delayTimeSpan} because fewer than {ThrottleEngagingBatchRecordCount} records were processed during the current execution interval.");
-                            await Task.Delay(delayTimeSpan, stoppingToken);
+                            await awaiter.WaitForDelayAsync(delayTimeSpan, "for its throttle interval to pass", stopToken);
                         }
                         else
                         {
@@ -337,6 +376,12 @@ namespace MyGeotabAPIAdapter.Services
                     }
 
                     logger.Trace($"Completed iteration of {methodBase.ReflectedType.Name}.{methodBase.Name}");
+                }
+                catch (OperationCanceledException ex) when (AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
+                {
+                    // The adapter is stopping: not a failure, so the cancellation is rethrown as itself and the service ends cancelled.
+                    logger.Warn($"{CurrentClassName} process cancelled.");
+                    throw;
                 }
                 catch (OperationCanceledException)
                 {
@@ -366,6 +411,14 @@ namespace MyGeotabAPIAdapter.Services
         {
             var dbOserviceTrackings = await serviceTracker.GetDbOServiceTrackingListAsync();
             adapterEnvironment.ValidateAdapterEnvironment(dbOserviceTrackings, AdapterService.FaultDataLocationService2, adapterConfiguration.DisableMachineNameValidation);
+
+            // Cloud Analytics Publisher batch manifest: with the switch on, this service checks for a tracking write that no copy of the adapter announced, and records its writer
+            // status, before the tracking refresh below, which announces itself.
+            if (adapterConfiguration.EnableBatchManifest == true)
+            {
+                await gcapWriterStatusReporter.RecordServiceStartAsync(AdapterService.FaultDataLocationService2, adapterConfiguration.EnableFaultDataLocationService);
+            }
+
             await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
             {
                 using (var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase))

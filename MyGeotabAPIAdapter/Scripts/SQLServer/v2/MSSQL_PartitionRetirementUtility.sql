@@ -32,12 +32,13 @@
 --
 --     1. [dbo].[spAdapterPartitionRetirement_Preview] @OlderThan
 --          Always read-only. Reports what the other two procedures would do:
---          retirable periods, per-table row counts, non-aligned indexes and
---          constraints, foreign keys that must be dropped/recreated, staging
---          tables awaiting archive, and filegroups that can be removed.
+--          retirable periods, per-table row counts, the Cloud Analytics
+--          Publisher's retirement holds (where it is installed), non-aligned
+--          indexes and constraints, foreign keys that must be dropped/recreated,
+--          staging tables awaiting archive, and filegroups that can be removed.
 --
 --     2. [dbo].[spAdapterPartitionRetirement_SwitchOut] @OlderThan, @Execute = 0,
---          @AcknowledgeSessionCheckUnavailable = 0
+--          @AcknowledgeSessionCheckUnavailable = 0, @AcknowledgeUnpublishedRows = 0
 --          README steps 2-5. For each partitioned table holding rows in a
 --          retirable period: creates a staging table on the partition's
 --          filegroup (cloning the table's actual clustered structure — clustered
@@ -64,6 +65,19 @@
 --          is empty in EVERY table on the partition function), and removes the
 --          freed files and filegroups.
 --
+--   THE CLOUD ANALYTICS PUBLISHER: where the publisher's schema (gcap) is
+--   installed, SwitchOut first reads the publisher's retirement holds (the view
+--   [gcap].[RetirementHold]). If a period it would switch out could hold rows
+--   the publisher has not published yet - one of its tables holds rows there
+--   and the period ends after that table's lowest HoldFrom - execution refuses
+--   before anything is modified, naming the tables, their holds and reasons,
+--   and the latest cutoff that would pass. A dry run and Preview report the
+--   same without refusing. If gcap is installed but the view cannot be read,
+--   execution refuses too. @AcknowledgeUnpublishedRows = 1 switches the
+--   partitions out anyway, with a warning: rows the publisher has not
+--   published are then never published. Without gcap the procedures behave as
+--   if the publisher did not exist.
+--
 --   Safety properties:
 --     - @Execute defaults to 0 on both modifying procedures: they only PRINT the
 --       exact statements they would run. Set @Execute = 1 to perform them.
@@ -76,6 +90,9 @@
 --       section's order of operations, step 1). If the session check cannot be
 --       performed (VIEW SERVER STATE not held), execution refuses unless
 --       @AcknowledgeSessionCheckUnavailable = 1.
+--     - Where the Cloud Analytics Publisher is installed, SwitchOut execution
+--       never switches out a period that could hold rows it has not published
+--       yet, unless @AcknowledgeUnpublishedRows = 1 (see above).
 --     - Every phase is re-runnable: an execution interrupted at any point can be
 --       re-run with the same parameters and will complete the remaining work.
 --       Before a foreign key, constraint or non-aligned index is dropped, its
@@ -125,6 +142,9 @@ BEGIN
     DECLARE @interval nvarchar(50);
     DECLARE @firstBoundary datetime2(7);
     DECLARE @msg nvarchar(4000);
+    -- The Cloud Analytics Publisher's retirement holds (section 4b).
+    DECLARE @holdError nvarchar(2048);
+    DECLARE @holdCount int, @heldCount int, @heldCatchAll int, @latestPass datetime2(7);
 
     -- ======================================================================================
     -- Validate.
@@ -299,6 +319,73 @@ BEGIN
     ORDER BY pd.[IsCatchAll] DESC, pd.[PeriodStart], tr.[TableName];
 
     -- ======================================================================================
+    -- 4b: The Cloud Analytics Publisher's retirement holds, only where its schema (gcap)
+    --     exists: SwitchOut's findings, by the same rule (see its phase 0) - a table holding
+    --     rows in a retirable period that ends after the table's lowest HoldFrom in
+    --     gcap.RetirementHold. SwitchOut execution refuses on any of them, or when the view
+    --     cannot be read, unless @AcknowledgeUnpublishedRows = 1.
+    IF SCHEMA_ID(N'gcap') IS NOT NULL
+    BEGIN
+        CREATE TABLE #holds (
+            [HoldId] int IDENTITY(1, 1) PRIMARY KEY,
+            [TableName] nvarchar(128) COLLATE DATABASE_DEFAULT NULL,
+            [HoldFrom] datetime2(7) NULL,
+            [Reason] nvarchar(100) COLLATE DATABASE_DEFAULT NULL
+        );
+        BEGIN TRY
+            EXEC sp_executesql N'INSERT INTO #holds ([TableName], [HoldFrom], [Reason]) SELECT [TableName], [HoldFrom], [Reason] FROM [gcap].[RetirementHold];';
+        END TRY
+        BEGIN CATCH
+            SET @holdError = ERROR_MESSAGE();
+            IF RIGHT(@holdError, 1) = N'.' SET @holdError = LEFT(@holdError, LEN(@holdError) - 1);
+        END CATCH;
+
+        IF @holdError IS NOT NULL
+        BEGIN
+            SET @msg = CONCAT(N'WARNING: The Cloud Analytics Publisher''s retirement holds could not be read (', @holdError, N'). SwitchOut execution refuses unless @AcknowledgeUnpublishedRows = 1.');
+            PRINT @msg;
+        END
+        ELSE
+        BEGIN
+            -- The partition before the first boundary has no start: ISNULL keeps the NULL out of
+            -- MIN (whose warning would reach the operator); @heldCatchAll then decides the message.
+            SELECT @holdCount = COUNT(*) FROM #holds;
+            SELECT @heldCount = COUNT(DISTINCT h.[HoldId]),
+                   @latestPass = MIN(ISNULL(pd.[PeriodStart], CONVERT(datetime2(7), '0001-01-01'))),
+                   @heldCatchAll = MAX(CASE WHEN pd.[IsCatchAll] = 1 THEN 1 ELSE 0 END)
+            FROM #holds h
+            JOIN #tableRows tr ON tr.[TableName] = h.[TableName] AND tr.[Rows] > 0
+            JOIN #periods pd ON pd.[PartitionNumber] = tr.[PartitionNumber]
+            WHERE pd.[PeriodEnd] > ISNULL(h.[HoldFrom], CONVERT(datetime2(7), '0001-01-01'));
+
+            IF @heldCount = 0
+            BEGIN
+                SET @msg = CASE WHEN @holdCount = 0 THEN N'Publisher holds: the Cloud Analytics Publisher holds no partitions.'
+                                ELSE CONCAT(N'Publisher holds: none of the Cloud Analytics Publisher''s ', @holdCount, N' hold(s) reaches a period SwitchOut would switch out.') END;
+                PRINT @msg;
+            END
+            ELSE
+            BEGIN
+                SELECT
+                    N'Publisher holds (SwitchOut execution refuses unless @AcknowledgeUnpublishedRows = 1)' AS [Report],
+                    h.[TableName], h.[HoldFrom], h.[Reason], COUNT(*) AS [PeriodsThatCouldHoldThem]
+                FROM #holds h
+                JOIN #tableRows tr ON tr.[TableName] = h.[TableName] AND tr.[Rows] > 0
+                JOIN #periods pd ON pd.[PartitionNumber] = tr.[PartitionNumber]
+                WHERE pd.[PeriodEnd] > ISNULL(h.[HoldFrom], CONVERT(datetime2(7), '0001-01-01'))
+                GROUP BY h.[HoldId], h.[TableName], h.[HoldFrom], h.[Reason]
+                ORDER BY h.[TableName], h.[HoldFrom], h.[Reason], h.[HoldId];
+                SET @msg = CONCAT(N'NOTE: SwitchOut execution at this @OlderThan would REFUSE unless @AcknowledgeUnpublishedRows = 1: the Cloud Analytics Publisher still needs rows in the periods above. ',
+                    CASE WHEN @heldCatchAll = 1
+                         THEN CONCAT(N'No cutoff that retires anything would pass: the partition before the first boundary (', CONVERT(nvarchar(19), @firstBoundary, 120), N') could hold rows the publisher still needs, and every run that retires anything switches it out.')
+                         ELSE CONCAT(N'The latest cutoff that would pass is ', CONVERT(nvarchar(19), @latestPass, 120), N'.') END);
+                PRINT @msg;
+            END;
+        END;
+        DROP TABLE #holds;
+    END;
+
+    -- ======================================================================================
     -- 5: Non-aligned indexes and constraints on the partitioned tables (SwitchOut drops
     --    and recreates these - README steps 3 and 5), foreign keys it must drop/recreate,
     --    tables it will refuse or skip, and any pending recreations from an interrupted run.
@@ -468,7 +555,8 @@ GO
 --
 --   Order of work (all definitions are captured and validated BEFORE the first
 --   drop, and every dropped object leaves a marker until it is recreated):
---     Phase 0 - pre-flight guards (refuse or skip-and-report; nothing modified).
+--     Phase 0 - pre-flight guards (refuse or skip-and-report; nothing modified),
+--               the Cloud Analytics Publisher's retirement holds first.
 --     Phase 1 - capture definitions + write markers:
 --                 'PartitionRetirement_Fk_<name>'  (on the referencing table)
 --                 'PartitionRetirement_Cns_<name>' (PRIMARY KEY / UNIQUE constraint)
@@ -482,7 +570,8 @@ GO
 CREATE OR ALTER PROCEDURE [dbo].[spAdapterPartitionRetirement_SwitchOut]
     @OlderThan datetime2(7),
     @Execute bit = 0,
-    @AcknowledgeSessionCheckUnavailable bit = 0
+    @AcknowledgeSessionCheckUnavailable bit = 0,
+    @AcknowledgeUnpublishedRows bit = 0
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -497,6 +586,14 @@ BEGIN
     DECLARE @sql nvarchar(max);
     DECLARE @sessionListFull nvarchar(max);
     DECLARE @sessionList nvarchar(2000);
+    -- The Cloud Analytics Publisher's retirement holds (phase 0).
+    DECLARE @holdError nvarchar(2048);
+    DECLARE @holdCount int, @heldCount int, @heldCatchAll int, @latestPass datetime2(7);
+    DECLARE @heldList nvarchar(max), @heldListShort nvarchar(1000), @holdCutoff nvarchar(400), @holdRemedies nvarchar(400);
+    DECLARE @hTable nvarchar(128), @hFrom datetime2(7), @hReason nvarchar(100), @hPeriods int;
+
+    -- An explicit NULL must not count as the acknowledgement.
+    SET @AcknowledgeUnpublishedRows = ISNULL(@AcknowledgeUnpublishedRows, 0);
 
     BEGIN TRY
         -- ======================================================================================
@@ -668,6 +765,119 @@ BEGIN
 
         -- ======================================================================================
         -- Phase 0 - pre-flight guards. Nothing is modified in this phase.
+
+        -- The Cloud Analytics Publisher's retirement holds, only where its schema (gcap)
+        -- exists. A (table, period) of the plan could hold rows the publisher has not
+        -- published yet when the period ends after that table's lowest HoldFrom in
+        -- gcap.RetirementHold. Judged on the whole plan, before the per-table skips below, so
+        -- the findings are Preview's (its section 4b applies the same rule). On any finding,
+        -- execution refuses before anything is modified, unless @AcknowledgeUnpublishedRows =
+        -- 1, and a dry run reports the same. It refuses rather than retiring less: the message
+        -- names the latest cutoff that would pass, and the operator chooses. If gcap exists
+        -- but the view cannot be read, the holds are unknown, so execution refuses all the
+        -- same (fail closed).
+        IF SCHEMA_ID(N'gcap') IS NOT NULL
+        BEGIN
+            CREATE TABLE #holds (
+                [HoldId] int IDENTITY(1, 1) PRIMARY KEY,
+                [TableName] nvarchar(128) COLLATE DATABASE_DEFAULT NULL,
+                [HoldFrom] datetime2(7) NULL,
+                [Reason] nvarchar(100) COLLATE DATABASE_DEFAULT NULL
+            );
+            BEGIN TRY
+                EXEC sp_executesql N'INSERT INTO #holds ([TableName], [HoldFrom], [Reason]) SELECT [TableName], [HoldFrom], [Reason] FROM [gcap].[RetirementHold];';
+            END TRY
+            BEGIN CATCH
+                SET @holdError = ERROR_MESSAGE();
+                IF RIGHT(@holdError, 1) = N'.' SET @holdError = LEFT(@holdError, LEN(@holdError) - 1);
+            END CATCH;
+
+            IF @holdError IS NOT NULL
+            BEGIN
+                IF @Execute = 1 AND @AcknowledgeUnpublishedRows = 0
+                BEGIN
+                    RAISERROR('ERROR: The Cloud Analytics Publisher''s schema (gcap) is installed, but its retirement holds could not be read (%s), so this run could switch out rows the publisher has not published yet. Repair the publisher''s schema, or uninstall it where nothing is published any more, or re-run with @AcknowledgeUnpublishedRows = 1 to switch the partitions out anyway.', 16, 1, @holdError);
+                    RETURN;
+                END;
+                SET @msg = CONCAT(
+                    CASE WHEN @AcknowledgeUnpublishedRows = 0 THEN N'NOTE: Execution would REFUSE: the' ELSE N'WARNING: The' END,
+                    N' Cloud Analytics Publisher''s retirement holds could not be read (', @holdError, N'). ',
+                    CASE WHEN @AcknowledgeUnpublishedRows = 0 THEN N'Repair the publisher''s schema, or uninstall it where nothing is published any more, or re-run with @AcknowledgeUnpublishedRows = 1 to switch the partitions out anyway.'
+                         WHEN @Execute = 1 THEN N'Switching the partitions out on @AcknowledgeUnpublishedRows = 1, whatever the publisher still needs: rows it has not published from them will never be published.'
+                         ELSE N'On @AcknowledgeUnpublishedRows = 1, execution would switch the partitions out whatever the publisher still needs, and rows it has not published from them would never be published.' END);
+                PRINT @msg;
+            END
+            ELSE
+            BEGIN
+                -- The partition before the first boundary has no start: ISNULL keeps the NULL out
+                -- of MIN (whose warning would reach the operator); @heldCatchAll then decides the
+                -- message.
+                SELECT @holdCount = COUNT(*) FROM #holds;
+                SELECT @heldCount = COUNT(DISTINCT h.[HoldId]),
+                       @latestPass = MIN(ISNULL(w.[PeriodStart], CONVERT(datetime2(7), '0001-01-01'))),
+                       @heldCatchAll = MAX(CASE WHEN w.[IsCatchAll] = 1 THEN 1 ELSE 0 END)
+                FROM #holds h
+                JOIN #work w ON w.[TableName] = h.[TableName]
+                JOIN #periods pd ON pd.[Suffix] = w.[Suffix]
+                WHERE pd.[PeriodEnd] > ISNULL(h.[HoldFrom], CONVERT(datetime2(7), '0001-01-01'));
+
+                IF @heldCount = 0
+                BEGIN
+                    SET @msg = CASE WHEN @holdCount = 0 THEN N'Publisher holds: the Cloud Analytics Publisher holds no partitions.'
+                                    ELSE CONCAT(N'Publisher holds: none of the Cloud Analytics Publisher''s ', @holdCount, N' hold(s) reaches a period this run would switch out.') END;
+                    PRINT @msg;
+                END
+                ELSE
+                BEGIN
+                    DECLARE holdCursor CURSOR LOCAL FAST_FORWARD FOR
+                        SELECT h.[TableName], h.[HoldFrom], h.[Reason], COUNT(*)
+                        FROM #holds h
+                        JOIN #work w ON w.[TableName] = h.[TableName]
+                        JOIN #periods pd ON pd.[Suffix] = w.[Suffix]
+                        WHERE pd.[PeriodEnd] > ISNULL(h.[HoldFrom], CONVERT(datetime2(7), '0001-01-01'))
+                        GROUP BY h.[HoldId], h.[TableName], h.[HoldFrom], h.[Reason]
+                        ORDER BY h.[TableName], h.[HoldFrom], h.[Reason], h.[HoldId];
+                    OPEN holdCursor;
+                    FETCH NEXT FROM holdCursor INTO @hTable, @hFrom, @hReason, @hPeriods;
+                    WHILE @@FETCH_STATUS = 0
+                    BEGIN
+                        PRINT CONCAT(N'-- PUBLISHER HOLD on ', QUOTENAME(@hTable), N': the Cloud Analytics Publisher still needs rows from ',
+                                     ISNULL(CONVERT(nvarchar(19), @hFrom, 120), N'0001-01-01 00:00:00'), N' (', @hReason, N'); this run would switch out ',
+                                     @hPeriods, N' period(s) of this table that could hold them.');
+                        SET @heldList = CONCAT(@heldList, CASE WHEN @heldList IS NULL THEN N'' ELSE N'; ' END, QUOTENAME(@hTable), N' held from ',
+                                               ISNULL(CONVERT(nvarchar(19), @hFrom, 120), N'0001-01-01 00:00:00'), N' (', @hReason, N')');
+                        FETCH NEXT FROM holdCursor INTO @hTable, @hFrom, @hReason, @hPeriods;
+                    END;
+                    CLOSE holdCursor;
+                    DEALLOCATE holdCursor;
+
+                    -- The latest cutoff that would pass is the earliest start among the periods
+                    -- that conflict: at that cutoff none of them is switched out. The partition
+                    -- before the first boundary has no start, and every run that retires anything
+                    -- switches it out (when it holds rows), so then no such cutoff exists.
+                    SET @holdCutoff = CASE WHEN @heldCatchAll = 1
+                        THEN CONCAT(N'No cutoff that retires anything would pass: the partition before the first boundary (', CONVERT(nvarchar(19), @firstBoundary, 120), N') could hold rows the publisher still needs, and every run that retires anything switches it out.')
+                        ELSE CONCAT(N'The latest cutoff that would pass is ', CONVERT(nvarchar(19), @latestPass, 120), N'.') END;
+                    SET @holdRemedies = CONCAT(N'Start the publisher with the adapter still stopped, let it catch up, stop it and run this again',
+                        CASE WHEN @heldCatchAll = 1 THEN N'' ELSE N'; or retire up to that cutoff' END,
+                        N'; or re-run with @AcknowledgeUnpublishedRows = 1 to switch them out anyway');
+
+                    IF @Execute = 1 AND @AcknowledgeUnpublishedRows = 0
+                    BEGIN
+                        -- Every hold is printed above; the error carries as many as RAISERROR's
+                        -- 2,047 characters allow.
+                        SET @heldListShort = CASE WHEN LEN(@heldList) > 1000 THEN CONCAT(LEFT(@heldList, 997), N'...') ELSE @heldList END;
+                        RAISERROR('ERROR: The Cloud Analytics Publisher still needs rows in periods this run would switch out: %s. %s %s, and the rows the publisher has not published from them are never published. An installation that no longer publishes can uninstall the publisher''s schema, after which nothing is held.', 16, 1, @heldListShort, @holdCutoff, @holdRemedies);
+                        RETURN;
+                    END;
+                    SET @msg = CASE
+                        WHEN @AcknowledgeUnpublishedRows = 0 THEN CONCAT(N'NOTE: Execution would REFUSE: the Cloud Analytics Publisher still needs rows in the periods above. ', @holdCutoff, N' ', @holdRemedies, N'.')
+                        WHEN @Execute = 1 THEN CONCAT(N'WARNING: ', @holdCutoff, N' Switching the periods above out on @AcknowledgeUnpublishedRows = 1: the rows the publisher has not published from them will never be published.')
+                        ELSE CONCAT(N'WARNING: ', @holdCutoff, N' On @AcknowledgeUnpublishedRows = 1, execution would switch the periods above out all the same, and the rows the publisher has not published from them would never be published.') END;
+                    PRINT @msg;
+                END;
+            END;
+        END;
 
         -- Impossible state guard: staging already holds rows while the live partition also
         -- holds rows. A completed SWITCH empties the partition, so this cannot result from
@@ -1247,6 +1457,7 @@ BEGIN
         DROP TABLE #work;
         DROP TABLE #skips;
         DROP TABLE #captures;
+        DROP TABLE IF EXISTS #holds;
     END TRY
     BEGIN CATCH
         THROW;

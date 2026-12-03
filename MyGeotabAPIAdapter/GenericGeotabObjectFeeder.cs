@@ -38,9 +38,14 @@ namespace MyGeotabAPIAdapter
         readonly AdapterService adapterServiceType = AdapterService.NullValue;
         readonly SemaphoreSlim initializationLock = new(1, 1);
 
+        // Indicates whether FeedStartTimeUtc has been set to the current time for a FeedStartOption.CurrentTime start. It is set only once, so that a retry, or a rollback before any feed version has been committed to the adapter database, starts the feed from the same point in time.
+        bool currentTimeFeedStartTimeUtcCaptured = false;
+
         readonly IAdapterConfiguration adapterConfiguration;
         readonly IDateTimeHelper dateTimeHelper;
         readonly IMyGeotabAPIHelper myGeotabAPIHelper;
+        // The adapter's stop signal, which ends the MyGeotab API helper's retries, and the waits between them, of a call that is under way when the adapter stops.
+        readonly IAdapterStopTokens adapterStopTokens;
 
         readonly Logger logger = LogManager.GetCurrentClassLogger();
 
@@ -83,8 +88,9 @@ namespace MyGeotabAPIAdapter
         /// <summary>
         /// Initializes a new instance of the <see cref="GenericGeotabObjectFeeder{T}"/> class.
         /// </summary>
-        public GenericGeotabObjectFeeder(IAdapterConfiguration adapterConfiguration, IDateTimeHelper dateTimeHelper, IMyGeotabAPIHelper myGeotabAPIHelper)
+        public GenericGeotabObjectFeeder(IAdapterConfiguration adapterConfiguration, IDateTimeHelper dateTimeHelper, IMyGeotabAPIHelper myGeotabAPIHelper, IAdapterStopTokens adapterStopTokens)
         {
+            this.adapterStopTokens = adapterStopTokens;
             this.adapterConfiguration = adapterConfiguration;
             this.dateTimeHelper = dateTimeHelper;
             this.myGeotabAPIHelper = myGeotabAPIHelper;
@@ -175,15 +181,20 @@ namespace MyGeotabAPIAdapter
                         // GetFeed *search not supported for DeviceStatusInfo. 
                         if (typeParameterType == typeof(DeviceStatusInfo))
                         {
-                            feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(LastFeedVersion, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks);
+                            feedResult = await GetFeedFromLastFeedVersionAsync();
 
                             // Switch to FeedVersion for subsequent calls.
                             FeedStartOption = FeedStartOption.FeedVersion;
                         }
                         else
                         {
-                            FeedStartTimeUtc = DateTime.UtcNow;
-                            feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(FeedStartTimeUtc, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks);
+                            // Take the current time only once. Taking a new "now" on a retry, or after a rollback before any feed version has been committed to the adapter database, would skip the records generated in between.
+                            if (currentTimeFeedStartTimeUtcCaptured == false)
+                            {
+                                FeedStartTimeUtc = DateTime.UtcNow;
+                                currentTimeFeedStartTimeUtcCaptured = true;
+                            }
+                            feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(FeedStartTimeUtc, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks, adapterStopTokens.Stopping);
 
                             // Switch to FeedVersion for subsequent calls.
                             FeedStartOption = FeedStartOption.FeedVersion;
@@ -193,21 +204,21 @@ namespace MyGeotabAPIAdapter
                         // GetFeed *search not supported for DeviceStatusInfo. 
                         if (typeParameterType == typeof(DeviceStatusInfo))
                         {
-                            feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(LastFeedVersion, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks);
+                            feedResult = await GetFeedFromLastFeedVersionAsync();
 
                             // Switch to FeedVersion for subsequent calls.
                             FeedStartOption = FeedStartOption.FeedVersion;
                         }
                         else
                         {
-                            feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(FeedStartTimeUtc, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks);
+                            feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(FeedStartTimeUtc, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks, adapterStopTokens.Stopping);
 
                             // Switch to FeedVersion for subsequent calls.
                             FeedStartOption = FeedStartOption.FeedVersion;
                         }
                         break;
                     case FeedStartOption.FeedVersion:
-                        feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(LastFeedVersion, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks);
+                        feedResult = await GetFeedFromLastFeedVersionAsync();
                         break;
                     default:
                         break;
@@ -252,6 +263,18 @@ namespace MyGeotabAPIAdapter
             {
                 logger.Debug($"{typeParameterType.Name} data feed not polled; {FeedPollingIntervalSeconds} seconds have not passed since last poll.");
             }
+        }
+
+        /// <summary>
+        /// Calls GetFeed with <see cref="LastFeedVersion"/> as the fromVersion. If <see cref="LastFeedVersion"/> is null, a warning is logged first, because MyGeotab starts a feed requested without a fromVersion at its current version, and any data not yet retrieved is then skipped.
+        /// </summary>
+        async Task<FeedResult<T>> GetFeedFromLastFeedVersionAsync()
+        {
+            if (LastFeedVersion == null)
+            {
+                logger.Warn($"GetFeed is about to be called for '{typeParameterType.Name}' without a fromVersion. MyGeotab will start the feed at its current version, so any {typeParameterType.Name} records that have not yet been retrieved will be skipped.");
+            }
+            return await myGeotabAPIHelper.GetFeedAsync<T>(LastFeedVersion, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks, adapterStopTokens.Stopping);
         }
 
         /// <inheritdoc/>
@@ -303,11 +326,12 @@ namespace MyGeotabAPIAdapter
 
         /// <inheritdoc/>
         public void Rollback(long? lastProcessedFeedVersion)
-        { 
-            LastFeedVersion = lastProcessedFeedVersion;
+        {
+            // Treat the saved feed version as InitializeAsync does. A version greater than 0 means that data has already been written to the adapter database, so the feed resumes from it. Otherwise (null after a fresh install or a database clear, or a value of 0 or less set manually), no feed version has been committed yet, so the configured FeedStartOption is restored and the feed starts over from where it was configured to start. FeedStartTimeUtc is left unchanged: it holds the configured time (SpecificTime) or, once a GetFeed attempt has been made under CurrentTime, the time of the first such attempt (CurrentTime). Calling GetFeed without a fromVersion would instead start the feed at the current version and skip all earlier data.
+            LastFeedVersion = lastProcessedFeedVersion ?? DefaultLastFeedVersion;
             LastFeedRetrievalTimeUtc = DateTime.MinValue;
 
-            if (lastProcessedFeedVersion == null && FeedStartOption != ConfiguredFeedStartOption)
+            if (lastProcessedFeedVersion == null || lastProcessedFeedVersion <= 0)
             {
                 FeedStartOption = ConfiguredFeedStartOption;
             }

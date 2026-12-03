@@ -201,6 +201,7 @@ CREATE TABLE [gda].[Q_ProvisionDevices](
     [ProcessingStatus] [tinyint] NOT NULL CONSTRAINT [DF_Q_Prov_ProcessingStatus] DEFAULT (0),
     [ProcessingStartTimeUtc] [datetime2](7) NULL,
     [RetryCount] [tinyint] NOT NULL CONSTRAINT [DF_Q_Prov_Retry] DEFAULT (0),
+    [ProvisioningRequestSentUtc] [datetime2](7) NULL,
  CONSTRAINT [PK_Q_ProvisionDevices] PRIMARY KEY CLUSTERED 
 (
     [id] ASC
@@ -246,6 +247,23 @@ GO
 CREATE NONCLUSTERED INDEX [IX_Q_ProvisionDevices_Exhausted]
 ON [gda].[Q_ProvisionDevices] ([id])
 WHERE ([RetryCount] > 0);
+GO
+
+-- [ProvisioningRequestSentUtc] (added in 5.3.0.0) marks a record whose provisioning
+-- request may have reached MyAdmin: the adapter sets it, in a write committed on its
+-- own, immediately before each attempt it sends, and clears it when MyAdmin rejects
+-- the attempt before processing it. The claim procedure never claims a marked row,
+-- and moves one whose mark is stale to Q_ProvisionDevicesFail. The column is the
+-- table's last, as ALTER TABLE ... ADD places it on an upgraded database.
+--
+-- The _RequestSent index serves that statement, which runs before EVERY claim and,
+-- like the exhausted-row sweep, finds nothing in the healthy case: unindexed, it would
+-- read the whole queue to conclude so. It holds only marked rows - at most the
+-- requests in flight on a healthy queue. The statement's explicit
+-- [ProvisioningRequestSentUtc] IS NOT NULL is what lets the optimizer match it.
+CREATE NONCLUSTERED INDEX [IX_Q_ProvisionDevices_RequestSent]
+ON [gda].[Q_ProvisionDevices] ([id])
+WHERE ([ProvisioningRequestSentUtc] IS NOT NULL);
 GO
 
 
@@ -297,12 +315,18 @@ GO
 --     was re-read from the queue filtered on the GETUTCDATE() value just written, and
 --     two instances claiming inside one ~3.33 ms tick each received BOTH batches - so
 --     the atomic pop was stated here but not delivered. See the note in the body.
+--
+--     A record marked as sent ([ProvisioningRequestSentUtc] is set) is never claimed:
+--     its provisioning request may have reached MyAdmin, which carries a provisioning
+--     through and bills it whether or not the adapter is still waiting. Once the mark
+--     is older than the stale threshold, the record is moved to Q_ProvisionDevicesFail
+--     with a reason saying so (since 5.3.0.0).
 -- Parameters:
 --   @BatchSize
 --     Maximum number of records to claim in a single batch.
 --   @StaleThresholdMinutes
 --     Minutes after which an "in progress" record is considered stale and eligible for
---     reclaim.
+--     reclaim, and after which a record marked as sent is moved to Q_ProvisionDevicesFail.
 --   @MaxClaimAttempts
 --     Claims a record may accumulate before it is treated as poison and moved to
 --     Q_ProvisionDevicesFail. Optional; when NULL a record is reclaimed indefinitely, which
@@ -318,6 +342,56 @@ BEGIN
 
     DECLARE @ProcessingStartTimeUtc DATETIME2 = GETUTCDATE();
     DECLARE @StaleThreshold DATETIME2 = DATEADD(MINUTE, -@StaleThresholdMinutes, GETUTCDATE());
+
+    -- Fail out rows whose provisioning request may have reached MyAdmin and whose result
+    -- was never recorded. The adapter marks a row ([ProvisioningRequestSentUtc]), in a
+    -- write committed on its own, immediately before each attempt it sends, and clears
+    -- the mark when MyAdmin rejects the attempt before processing it; a recorded result
+    -- deletes the row. So a marked row is one the adapter stopped or failed on after its
+    -- request may have been sent - a stop whose grace period ended mid-request, a result
+    -- that could not be written, a process that died. MyAdmin carries a provisioning
+    -- through, and bills it, whether or not its client is still waiting, so claiming such
+    -- a row would provision the device a second time: the claim below never takes a
+    -- marked row, and once its mark is stale this statement moves it to the fail table,
+    -- where an operator checks MyAdmin before queueing the device again. The reason
+    -- carries the phrase "may already have provisioned (and billed) this device", which
+    -- the adapter's other such failures carry too.
+    --
+    -- The MARK, not the claim, must be stale. One claim covers up to @BatchSize devices,
+    -- sent one after another, so the device in flight may have been claimed long ago and
+    -- marked seconds ago; testing the claim time would fail a request still in flight on
+    -- another instance, whose own write of the result would then miss its row. The mark is
+    -- always written after its claim, so a stale mark implies a stale claim, and a row an
+    -- operator left at ProcessingStatus 1 with no claim time is not stranded.
+    --
+    -- It runs before every claim and is not tied to @MaxClaimAttempts. It is bounded by
+    -- @BatchSize and takes READPAST, as the exhausted-row sweep below is and does, for the
+    -- same reasons. The explicit [ProvisioningRequestSentUtc] IS NOT NULL is what lets the
+    -- optimizer use the queue's filtered _RequestSent index, which holds only marked rows.
+    --
+    -- The reason is built with CONCAT, which treats NULL as empty, and the CASE for the
+    -- account, so a missing ErpNo (NULL or empty, as the adapter treats it) never empties
+    -- the reason. CONVERT style 120 gives yyyy-mm-dd hh:mi:ss.
+    DELETE TOP (@BatchSize) q
+    OUTPUT deleted.[id],
+           deleted.[ThirdPartyId], deleted.[ErpNo], deleted.[HardwareId],
+           deleted.[ProductId], deleted.[PromoCode], deleted.[SubPlan],
+           deleted.[RecordLastChangedUtc],
+           CONCAT(N'MyAdmin may already have provisioned (and billed) this device: a provisioning request for it was sent at ',
+                  CONVERT(varchar(19), deleted.[ProvisioningRequestSentUtc], 120),
+                  N' UTC and its result was never recorded (the adapter stopped or failed before recording it). Check MyAdmin for a device provisioned to ',
+                  CASE WHEN NULLIF(deleted.[ErpNo], '') IS NULL THEN N'its account (no ErpNo given)' ELSE N'account ''' + deleted.[ErpNo] + N'''' END,
+                  N' under product ', deleted.[ProductId],
+                  N' since then before queueing ThirdPartyId ''', deleted.[ThirdPartyId], N''' again.')
+      INTO [gda].[Q_ProvisionDevicesFail] (
+           [OriginalQueueId],
+           [ThirdPartyId], [ErpNo], [HardwareId], [ProductId], [PromoCode],
+           [SubPlan],
+           [OriginalRecordLastChangedUtc],
+           [FailureReason])
+    FROM [gda].[Q_ProvisionDevices] q WITH (READPAST)
+    WHERE q.[ProvisioningRequestSentUtc] IS NOT NULL
+      AND q.[ProvisioningRequestSentUtc] < @StaleThreshold;
 
     -- Fail out rows that have exhausted their claim attempts, so they stop being
     -- reclaimed forever. A stale row is reclaimed with RetryCount + 1 and retried on
@@ -362,6 +436,11 @@ BEGIN
     -- index it looks each row up in the clustered index, and without READPAST that lookup would
     -- wait on - and could deadlock with - a row another session has locked. A row it skips is
     -- taken by a later pass, as with the bound above.
+    --
+    -- A row marked as sent is left alone (since 5.3.0.0). One whose mark is recent may be
+    -- in flight on another instance, and must not be deleted under it; once its mark is
+    -- stale, the statement above moves it to the fail table with the reason that MyAdmin may
+    -- already have provisioned it, which "Exceeded" would hide.
     IF @MaxClaimAttempts IS NOT NULL
     BEGIN
         DELETE TOP (@BatchSize) q
@@ -380,7 +459,8 @@ BEGIN
         WHERE q.[RetryCount] >= @MaxClaimAttempts
           AND q.[RetryCount] > 0
           AND (q.[ProcessingStatus] = 0
-               OR q.[ProcessingStartTimeUtc] < @StaleThreshold);
+               OR q.[ProcessingStartTimeUtc] < @StaleThreshold)
+          AND q.[ProvisioningRequestSentUtc] IS NULL;
     END
 
     -- The batch this call claimed is identified by OUTPUT, not by the timestamp it
@@ -405,6 +485,11 @@ BEGIN
     -- unique - a bulk insert can land many rows on one value - and rows tied on it have
     -- no defined relative order, so which of them a TOP (@BatchSize) takes, and the
     -- order the batch comes back in, could differ between two runs of this procedure.
+    --
+    -- A row marked as sent is never claimed, on either arm of the OR (since 5.3.0.0): see
+    -- the first statement above. The predicate is a residual one; the
+    -- _RecordCreationTimeUtc index still drives the claim. Every row returned therefore
+    -- has [ProvisioningRequestSentUtc] NULL.
     DECLARE @ClaimedIds TABLE ([id] BIGINT NOT NULL PRIMARY KEY);
 
     -- Use a CTE to select ordered rows, then update them atomically.
@@ -412,8 +497,9 @@ BEGIN
         SELECT TOP (@BatchSize)
             id, ProcessingStatus, ProcessingStartTimeUtc, RetryCount
         FROM [gda].[Q_ProvisionDevices] WITH (ROWLOCK, UPDLOCK, READPAST)
-        WHERE ProcessingStatus = 0  -- Available
-           OR (ProcessingStatus = 1 AND ProcessingStartTimeUtc < @StaleThreshold)
+        WHERE (ProcessingStatus = 0  -- Available
+               OR (ProcessingStatus = 1 AND ProcessingStartTimeUtc < @StaleThreshold))
+          AND ProvisioningRequestSentUtc IS NULL
         ORDER BY RecordCreationTimeUtc, id
     )
     UPDATE BatchCTE
@@ -3167,7 +3253,7 @@ GO
 -- Single-row table enforced by CHECK constraint.
 CREATE TABLE [gda].[DIGInvalidRecordsCursor](
     [id] [int] NOT NULL CONSTRAINT [DF_DIGInvalidRecordsCursor_Id] DEFAULT (1) CHECK ([id] = 1),
-    [NextResultKey] [int] NOT NULL CONSTRAINT [DF_DIGInvalidRecordsCursor_NextResultKey] DEFAULT (0),
+    [NextResultKey] [bigint] NOT NULL CONSTRAINT [DF_DIGInvalidRecordsCursor_NextResultKey] DEFAULT (0),
     [LastUpdatedUtc] [datetime2](7) NOT NULL CONSTRAINT [DF_DIGInvalidRecordsCursor_LastUpdated] DEFAULT (SYSUTCDATETIME()),
  CONSTRAINT [PK_DIGInvalidRecordsCursor] PRIMARY KEY CLUSTERED ([id] ASC)
 ) ON [PRIMARY]
@@ -4984,7 +5070,7 @@ GO
 GRANT EXECUTE ON [gda].[spRetireDigPartitions] TO [geotabdigadapter_client];
 GO
 
-/*** [START] Database Maintenance (added in 5.2.0.0) ***/
+/*** [START] Database Maintenance (added in 5.2.0.0; fnStatsForLevel1DigMaintenance in 5.3.0.0) ***/
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 -- Create Table: DigMaintenanceLogs
 --
@@ -5029,6 +5115,58 @@ GO
 
 
 -- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+-- Create Function: fnStatsForLevel1DigMaintenance
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+-- ==========================================================================================
+-- Description:
+--   The modification counter and last update time of each statistics object on a gda
+--   table, one row per statistics object, for vwStatsForLevel1DigMaintenance.
+--
+--   sys.dm_db_stats_properties is called once per statement, in a loop, rather than for
+--   every statistics object in a single query. Each call on a partitioned table's
+--   statistics holds execution memory in proportion to the table's partition count until
+--   its statement ends, so one query making every call holds that memory for all of them
+--   at once, which on a database with many partitions can exhaust SQL Server's memory.
+--   Here each call's memory is released when its own statement ends.
+--
+--   Only the statistics objects of gda tables are read, so in a database shared with the
+--   MyGeotab API Adapter its statistics objects are not read here.
+--
+--   A statistics object that has never been built returns a row whose
+--   modification_counter and last_updated are NULL; one dropped while the function runs
+--   returns no row.
+-- ==========================================================================================
+CREATE FUNCTION [gda].[fnStatsForLevel1DigMaintenance]()
+RETURNS @mods TABLE ([object_id] int NOT NULL, [stats_id] int NOT NULL, [modification_counter] bigint NULL, [last_updated] datetime2(7) NULL)
+AS
+BEGIN
+    DECLARE @stats TABLE ([n] int IDENTITY(1, 1) PRIMARY KEY, [object_id] int NOT NULL, [stats_id] int NOT NULL);
+    INSERT INTO @stats ([object_id], [stats_id])
+    SELECT st.[object_id], st.[stats_id]
+    FROM sys.stats st
+    INNER JOIN sys.tables tbl
+		ON tbl.[object_id] = st.[object_id]
+    INNER JOIN sys.schemas sch
+		ON sch.[schema_id] = tbl.[schema_id]
+    WHERE sch.[name] = 'gda';
+    DECLARE @i int = 1, @last int = (SELECT MAX([n]) FROM @stats), @object_id int, @stats_id int;
+    WHILE @i <= @last
+    BEGIN
+        SELECT @object_id = [object_id], @stats_id = [stats_id] FROM @stats WHERE [n] = @i;
+        INSERT INTO @mods ([object_id], [stats_id], [modification_counter], [last_updated])
+        SELECT @object_id, @stats_id, sp.[modification_counter], sp.[last_updated]
+        FROM sys.dm_db_stats_properties(@object_id, @stats_id) sp;
+        SET @i += 1;
+    END;
+    RETURN;
+END;
+GO
+
+
+-- >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 -- Create View: vwStatsForLevel1DigMaintenance
 SET ANSI_NULLS ON
 GO
@@ -5055,6 +5193,16 @@ GO
 --        to the statistics objects BEFORE summing repeats every row count once per
 --        statistics object, which multiplies the row count by the number of indexes times
 --        the number of statistics and divides the percentage by the same factor.
+--
+--   The statistics' modification counters come from fnStatsForLevel1DigMaintenance, which
+--   calls sys.dm_db_stats_properties once per statement, and only for the statistics
+--   objects of gda tables. Before version 5.3.0.0 this view made every call in one
+--   statement, and could make one for every statistics object in the database before
+--   applying the gda filter. Each call on a partitioned table's statistics holds execution
+--   memory in proportion to the table's partition count until its statement ends, so on a
+--   database with many partitions, or one shared with the MyGeotab API Adapter, reading
+--   the view could exhaust SQL Server's memory. The API Adapter's view made the same change
+--   in its version 5.3.0.0.
 -- ==========================================================================================
 CREATE VIEW [gda].[vwStatsForLevel1DigMaintenance]
 AS
@@ -5079,14 +5227,11 @@ TableRows AS (
     GROUP BY gt.[object_id]
 ),
 TableModifications AS (
-    SELECT gt.[object_id],
-        MAX(sp.[modification_counter]) AS ModsSinceLastStatsUpdate,
-        MAX(sp.[last_updated]) AS LastStatsUpdate
-    FROM GdaTables gt
-    INNER JOIN sys.stats st
-		ON st.[object_id] = gt.[object_id]
-    CROSS APPLY sys.dm_db_stats_properties(st.[object_id], st.[stats_id]) sp
-    GROUP BY gt.[object_id]
+    SELECT sm.[object_id],
+        MAX(sm.[modification_counter]) AS ModsSinceLastStatsUpdate,
+        MAX(sm.[last_updated]) AS LastStatsUpdate
+    FROM [gda].[fnStatsForLevel1DigMaintenance]() sm
+    GROUP BY sm.[object_id]
 ),
 TableStats AS (
     SELECT gt.SchemaName,
@@ -5147,6 +5292,12 @@ GO
 --   whole database, because it reads every index it is pointed at, and filtering its output
 --   afterwards would still read every index of every other schema in a database the two
 --   adapters share. It is read in 'LIMITED' mode: see the comment at the call.
+--
+--   XML and spatial indexes, and indexes other than columnstore indexes that don't allow page
+--   locks (ALLOW_PAGE_LOCKS = OFF), are left out. The adapter can't rebuild or reorganize an
+--   XML or spatial index one partition at a time, or reorganize an index without page locks,
+--   and one such statement failed the whole Level 2 run. Before version 5.3.0.0 they were
+--   returned.
 -- ==========================================================================================
 CREATE VIEW [gda].[vwStatsForLevel2DigMaintenance]
 AS
@@ -5180,6 +5331,13 @@ RawPartitionStats AS (
     WHERE ps.[index_id] > 0 -- (exclude heaps)
       -- In-row data only, so that each row's fragmentation and size describe the same allocation unit.
       AND ps.[alloc_unit_type_desc] = N'IN_ROW_DATA'
+      -- Only the indexes that the statements Level 2 issues (REBUILD and REORGANIZE, of the whole index or of one
+      -- partition) can act on: clustered and nonclustered row-store indexes (types 1 and 2) that allow page locks, and
+      -- columnstore indexes (types 5 and 6, which report page locks off, but both statements work on them). An XML or
+      -- spatial index can't be rebuilt or reorganized one partition at a time (error 7731), and an index with
+      -- ALLOW_PAGE_LOCKS = OFF can't be reorganized (error 1943); one such failed statement failed the whole Level 2
+      -- run. Level 2 now leaves them alone. Before version 5.3.0.0 they were returned.
+      AND ((idx.[type] IN (1, 2) AND idx.[allow_page_locks] = 1) OR idx.[type] IN (5, 6))
 ),
 PartitionStats AS (
     SELECT SchemaName,
@@ -5232,5 +5390,5 @@ GO
 -- Insert a record into the MiddlewareVersionInfo table to reflect the current
 -- database version.
 INSERT INTO [gda].[MiddlewareVersionInfo] ([DatabaseVersion], [RecordCreationTimeUtc])
-VALUES ('5.2.0.0', GETUTCDATE());
+VALUES ('5.3.0.0', GETUTCDATE());
 GO

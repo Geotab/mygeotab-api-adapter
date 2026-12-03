@@ -1,15 +1,17 @@
-﻿using MyGeotabAPIAdapter.Logging;
+﻿using Geotab.Checkmate.ObjectModel;
+using Geotab.Checkmate.Web;
+using MyGeotabAPIAdapter.Logging;
 using NLog;
 using Polly;
 using Polly.Retry;
-using Polly.Timeout;
 using Polly.Wrap;
 using System;
+using System.Threading;
 
 namespace MyGeotabAPIAdapter.MyGeotabAPI
 {
     /// <summary>
-    /// A helper class for enhancing application resiliency through the provision of policies that can provide for things such as setting timeouts and retries when executing MyGeotab API calls and encountering unhandled exceptions (rather than simply failing on the first attempt when the exception may be transient in nature).
+    /// A helper class for enhancing application resiliency through the provision of policies that retry MyGeotab API calls that encounter unhandled exceptions (rather than simply failing on the first attempt when the exception may be transient in nature). The policies do not limit the duration of an attempt: each attempt is bounded by the call's own timeout (and the MyGeotab API client's request timeout), and a retry uses the same timeout.
     /// </summary>
     public static class MyGeotabAPIResilienceHelper
     {
@@ -19,10 +21,8 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         public const string MyGeotabConnectionExceptionMessage_DbUnavailableException = "DbUnavailableException";
         public const string MyGeotabConnectionExceptionMessage_HttpRequestException_Connection_refused = "HttpRequestException Connection refused";
         public const string MyGeotabConnectionExceptionMessage_ServiceUnavailableException_Service_temporarily_unavailable = "ServiceUnavailableException Service temporarily unavailable";
-        
-        // Known MyGeotab API exception detail constants,
-        public const string MyGeotabException_WebServerInvoker = "WebServerInvoker";
-        public const string MyGeotabTimeoutExceptionMessage_OperationTimedOut = "The operation has timed out.";
+
+        // The text that names an ArgumentException-family server error type in an exception's message.
         public const string MyGeotabExceptionType_ArgumentException = "ArgumentException";
 
         /// <summary>
@@ -30,23 +30,71 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         /// </summary>
         public static int MaxRetries { get => 1000000; } // Essentially unlimited.
 
-        /// <summary>
-        /// The maximum allowed timeout in seconds for each MyGeotab API call.
-        /// </summary>
-        public static int MaxTimeoutSeconds { get => 3600; } // 1 hour
-
-        /// <summary>
-        /// The minimum allowed timeout in seconds for each MyGeotab API call.
-        /// </summary>
-        public static int MinTimeoutSeconds { get => 10; }
-
         // Polly context variable names:
-        public static string PollyContextKeyIsExceptionTimeoutRelated { get => "IsExceptionTimeoutRelated"; }
-        public static string PollyContextKeyRetryAttemptNumber { get => "RetryAttemptNumber"; }
-        public static string PollyContextKeyRetryAttemptTimeoutTimeSpan { get => "RetryAttemptTimeoutTimeSpan"; }
+        public static string PollyContextKeyCallTimeoutTimeSpan { get => "CallTimeoutTimeSpan"; }
+        public static string PollyContextKeyCancellationToken { get => "CancellationToken"; }
 
         /// <summary>
-        /// Creates an <see cref="AsyncRetryPolicy"/> for the <typeparamref name="TException"/> - handling only those <typeparamref name="TException"/>s that are deemed NOT to be timeout-related and are also not known exceptions that are already handled by existing MyGeotab connectivity restoration logic. Because unhandled exceptions can range from those that are transient in nature (which might be resolved with a quick retry) to those which are outage-related (and could extend over long periods of time), a staggered delay is implemented between succesive retry attempts. A delay of 1 second will be applied before the first retry attempt. Attempts 2-10 will each be preceeded by a 10-second delay. Attempts 11-20 will each be preceeded by a 30-second delay. Attempts 21-30 will each be preceeded by a 1-minute delay. Attempts 31-40 will each be preceeded by a 5-minute delay. All further retry attempts will each be preceeded by a 10-minute delay.
+        /// Creates the Polly <see cref="Context"/> for a MyGeotab API call executed through the policies created by <see cref="CreateAsyncPolicyWrapForMyGeotabAPICalls{TException}(ExceptionHelper, Logger)"/>. The context carries the call's timeout, which the retry policies include in the line they log for each retry, and the caller's <paramref name="cancellationToken"/>, if the call has one: once the caller has cancelled the call, the retry policies log nothing for it, and the cancellation ends the call. A retry policy's callback has no token parameter of its own, so the token travels in the context.
+        /// </summary>
+        /// <param name="timeoutSeconds">The call's timeout, in seconds, which applies to each attempt.</param>
+        /// <param name="cancellationToken">The caller's <see cref="CancellationToken"/> for the call, if any. This must be the caller's own token, not a token linked to the call's timeout, so that a timed-out attempt is still logged as a retry.</param>
+        /// <returns>A <see cref="Context"/> with the call's timeout and the caller's cancellation token set.</returns>
+        public static Context CreateContextForMyGeotabAPICall(int timeoutSeconds, CancellationToken cancellationToken = default)
+        {
+            var context = new Context();
+            context[PollyContextKeyCallTimeoutTimeSpan] = TimeSpan.FromSeconds(timeoutSeconds);
+            context[PollyContextKeyCancellationToken] = cancellationToken;
+            return context;
+        }
+
+        /// <summary>
+        /// Gets the call's timeout, for logging, from a Polly <see cref="Context"/> created by <see cref="CreateContextForMyGeotabAPICall(int, CancellationToken)"/>. Never throws: a context without the timeout gives "unknown", since an exception thrown from a retry policy's callback would escape the policy and end the call.
+        /// </summary>
+        /// <param name="context">The Polly context.</param>
+        /// <returns>The call's timeout as text, or "unknown" if not set.</returns>
+        static string GetCallTimeoutTextFromContext(Context context)
+        {
+            if (context != null && context.TryGetValue(PollyContextKeyCallTimeoutTimeSpan, out var callTimeout) && callTimeout is TimeSpan timeSpan)
+            {
+                return timeSpan.ToString();
+            }
+            return "unknown";
+        }
+
+        /// <summary>
+        /// Indicates whether the caller's cancellation token in a Polly <see cref="Context"/> created by <see cref="CreateContextForMyGeotabAPICall(int, CancellationToken)"/> has been cancelled.
+        /// </summary>
+        /// <param name="context">The Polly context.</param>
+        /// <returns><c>true</c> if the caller has cancelled the call; otherwise (including when the context has no token), <c>false</c>.</returns>
+        static bool IsCallCancelledByCaller(Context context)
+        {
+            return context != null && context.TryGetValue(PollyContextKeyCancellationToken, out var cancellationToken) && cancellationToken is CancellationToken token && token.IsCancellationRequested;
+        }
+
+        /// <summary>
+        /// Indicates whether the <paramref name="exception"/> is one that the MyGeotab server will return again on every retry of the same request, so retrying it is pointless and the caller must decide what to do. This is the case for a <see cref="DuplicateException"/>: the server rejected the request as a duplicate (for example, adding a device whose serial number already exists in the database).
+        /// </summary>
+        /// <param name="exception">The exception to be evaluated.</param>
+        /// <returns><c>true</c> if the <paramref name="exception"/> must not be retried; otherwise, <c>false</c>.</returns>
+        public static bool IsNonRetryableMyGeotabException(Exception exception) => exception is DuplicateException;
+
+        /// <summary>
+        /// Indicates whether the <paramref name="exception"/> is the MyGeotab server's rejection of the request as invalid, as the MyGeotab API client reports it: an <see cref="ArgumentException"/>, including an <see cref="ArgumentNullException"/> or <see cref="ArgumentOutOfRangeException"/> (the client's exception types for those server error types), or a <see cref="WebServerInvokerJsonException"/> whose message contains "ArgumentException". The client delivers a server error type it does not map to an exception type of its own, such as "InvalidEnumArgumentException", as a <see cref="WebServerInvokerJsonException"/> that names the server's type in its message. No other exception matches, whatever its message says: an HTTP error's body, which may come from the infrastructure in front of the server, is an exception's message too, and so is a server error such as a DbUnavailableException whose message happens to contain the word. The server returns a rejection again on every retry of the same request, and it is not a loss of connectivity, so <see cref="MyGeotabAPIHelper"/> passes it to its caller as itself rather than as a <see cref="MyGeotabAPIAdapter.Exceptions.MyGeotabConnectionException"/>.
+        /// </summary>
+        /// <param name="exception">The exception to be evaluated.</param>
+        /// <returns><c>true</c> if the <paramref name="exception"/> is an <see cref="ArgumentException"/>, or a <see cref="WebServerInvokerJsonException"/> whose message contains "ArgumentException"; otherwise, <c>false</c>.</returns>
+        public static bool IsMyGeotabRequestRejectedAsInvalid(Exception exception) => exception is ArgumentException || (exception is WebServerInvokerJsonException && exception.Message.Contains(MyGeotabExceptionType_ArgumentException));
+
+        /// <summary>
+        /// Indicates whether <see cref="CreateAsyncRetryPolicyForMyGeotabAPICallsNotTimedOut{TException}(ExceptionHelper, Logger)"/> leaves the <paramref name="exception"/> unretried as a possible rejection of the request as invalid: the server's rejection of the request as invalid (see <see cref="IsMyGeotabRequestRejectedAsInvalid(Exception)"/>), or any other exception whose message contains "ArgumentException". The message check is the one the policy has always made, so nothing it left unretried for its message is retried now. Only the retry policy uses this: <see cref="MyGeotabAPIHelper"/> decides from <see cref="IsMyGeotabRequestRejectedAsInvalid(Exception)"/> alone whether to pass an exception on as itself, so an exception that matches only for its message is passed on as a <see cref="MyGeotabAPIAdapter.Exceptions.MyGeotabConnectionException"/> if it is related to a loss of connectivity, and as itself otherwise.
+        /// </summary>
+        /// <param name="exception">The exception to be evaluated.</param>
+        /// <returns><c>true</c> if <see cref="IsMyGeotabRequestRejectedAsInvalid(Exception)"/> is <c>true</c> for the <paramref name="exception"/> or its message contains "ArgumentException"; otherwise, <c>false</c>.</returns>
+        public static bool IsMyGeotabRequestRejectedAsInvalidOrNamesArgumentException(Exception exception) => IsMyGeotabRequestRejectedAsInvalid(exception) || exception.Message.Contains(MyGeotabExceptionType_ArgumentException);
+
+        /// <summary>
+        /// Creates an <see cref="AsyncRetryPolicy"/> for the <typeparamref name="TException"/> - handling every <typeparamref name="TException"/> except known exceptions that are already handled by existing MyGeotab connectivity restoration logic, a ServiceUnavailableException (handled by <see cref="CreateAsyncRetryPolicyForMyGeotabAPICallsServiceUnavailable{TException}(ExceptionHelper, Logger)"/>), the server's rejection of the request as invalid and any other exception whose message contains "ArgumentException" (see <see cref="IsMyGeotabRequestRejectedAsInvalidOrNamesArgumentException(Exception)"/>), and non-retryable ones (see <see cref="IsNonRetryableMyGeotabException(Exception)"/>). This includes timeouts, whichever form they take: the MyGeotab API client's own request timeout, the call timeout set by <see cref="MyGeotabAPIHelper"/>, and a timeout reported by the MyGeotab server. A call that times out is retried with the same timeout, so retrying it at once would mostly repeat the same request against a server that is slow or unavailable. Because unhandled exceptions can range from those that are transient in nature (which might be resolved with a quick retry) to those which are outage-related (and could extend over long periods of time), a staggered delay is implemented between succesive retry attempts. A delay of 1 second will be applied before the first retry attempt. Attempts 2-10 will each be preceeded by a 10-second delay. Attempts 11-20 will each be preceeded by a 30-second delay. Attempts 21-30 will each be preceeded by a 1-minute delay. Attempts 31-40 will each be preceeded by a 5-minute delay. All further retry attempts will each be preceeded by a 10-minute delay.
         /// </summary>
         /// <typeparam name="TException">The type of <see cref="Exception"/> to be handled by the policy.</typeparam>
         /// <param name="exceptionHelper">The <see cref="ExceptionHelper"/> to be used for logging details of the <typeparam name="TException">.</param>
@@ -56,11 +104,11 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
         {
             return Policy
                 .Handle<TException>(exception =>
-                    exception.Message.Contains(MyGeotabTimeoutExceptionMessage_OperationTimedOut) == false
-                    && exception.Message.Contains(MyGeotabConnectionExceptionMessage_DbUnavailableException) == false
+                    exception.Message.Contains(MyGeotabConnectionExceptionMessage_DbUnavailableException) == false
                     && exception.Message.Contains(MyGeotabConnectionExceptionMessage_HttpRequestException_Connection_refused) == false
                     && exception.Message.Contains(MyGeotabConnectionExceptionMessage_ServiceUnavailableException_Service_temporarily_unavailable) == false
-                    && exception.Message.Contains(MyGeotabExceptionType_ArgumentException) == false)
+                    && IsMyGeotabRequestRejectedAsInvalidOrNamesArgumentException(exception) == false
+                    && IsNonRetryableMyGeotabException(exception) == false)
                 .WaitAndRetryAsync(
                     retryCount: MaxRetries,
                     sleepDurationProvider: (retryAttempt) => 
@@ -95,37 +143,33 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                     },
                     onRetry: (exception, sleepDuration, attemptNumber, context) =>
                     {
-                        // Set the IsExceptionTimeoutRelated variable value in the Polly context.
-                        context[PollyContextKeyIsExceptionTimeoutRelated] = false;
+                        // The caller has cancelled the call (for example, the adapter is stopping): log nothing. The wait before the retry then ends the call with the cancellation.
+                        if (IsCallCancelledByCaller(context))
+                        {
+                            return;
+                        }
 
                         // Log the exception first so that full details are available for debugging if needed.
                         exceptionHelper.LogException(exception, NLogLogLevelName.Warn, DefaultErrorMessagePrefix);
 
                         // Log details of the exception handling policy.
-                        var callTimeout = (TimeSpan)context[PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                        context[PollyContextKeyRetryAttemptNumber] = attemptNumber;
+                        var callTimeout = GetCallTimeoutTextFromContext(context);
                         logger.Warn($"{nameof(MyGeotabAPIResilienceHelper)} caught exception of type \'{exception.GetType().Name}\' with message \'{exception.Message}\'. Full details were logged immediately before this message. Geotab API call timeout was {callTimeout}. Retrying in {sleepDuration} (attempt {attemptNumber} of {MaxRetries}).");
                     }
                  );
         }
 
         /// <summary>
-        /// Creates an <see cref="AsyncRetryPolicy"/> for the <typeparamref name="TException"/> - handling only those <typeparamref name="TException"/>s that are deemed to be timeout-related and are also not known exceptions that are already handled by existing MyGeotab connectivity restoration logic. There is a one second delay before each retry attempt.
+        /// Creates an <see cref="AsyncRetryPolicy"/> for the <typeparamref name="TException"/> - handling only a ServiceUnavailableException reported by the MyGeotab server (itself or as an inner exception). There is a one second delay before each retry attempt. Timeouts are not handled here: they get the staggered delays of <see cref="CreateAsyncRetryPolicyForMyGeotabAPICallsNotTimedOut{TException}(ExceptionHelper, Logger)"/>.
         /// </summary>
         /// <typeparam name="TException">The type of <see cref="Exception"/> to be handled by the policy.</typeparam>
         /// <param name="exceptionHelper">The <see cref="ExceptionHelper"/> to be used for logging details of the <typeparam name="TException">.</param>
         /// <param name="logger">The logger to be used for logging any exception and retry-related information.</param>
         /// <returns></returns>
-        static AsyncRetryPolicy CreateAsyncRetryPolicyForMyGeotabAPICallsTimedOut<TException>(ExceptionHelper exceptionHelper, Logger logger) where TException : Exception
+        static AsyncRetryPolicy CreateAsyncRetryPolicyForMyGeotabAPICallsServiceUnavailable<TException>(ExceptionHelper exceptionHelper, Logger logger) where TException : Exception
         {
             return Policy
                 .Handle<TException>(exception =>
-                    exception.Message.Contains(MyGeotabTimeoutExceptionMessage_OperationTimedOut) == true
-                    && exception.StackTrace != null && exception.StackTrace.Contains(MyGeotabException_WebServerInvoker) == true
-                    && exception.Message.Contains(MyGeotabConnectionExceptionMessage_DbUnavailableException) == false 
-                    && exception.Message.Contains(MyGeotabConnectionExceptionMessage_HttpRequestException_Connection_refused) == false 
-                    && exception.Message.Contains(MyGeotabConnectionExceptionMessage_ServiceUnavailableException_Service_temporarily_unavailable) == false)
-                .Or<TException>(exception =>
                     exception.Message.Contains(MyGeotabConnectionExceptionMessage_ServiceUnavailableException_Service_temporarily_unavailable))
                 .OrInner<TException>(exception =>
                     exception.Message.Contains(MyGeotabConnectionExceptionMessage_ServiceUnavailableException_Service_temporarily_unavailable))
@@ -134,149 +178,34 @@ namespace MyGeotabAPIAdapter.MyGeotabAPI
                     sleepDurationProvider: (retryAttempt) => TimeSpan.FromSeconds(1),
                     onRetry: (exception, sleepDuration, attemptNumber, context) =>
                     {
-                        // Set the IsExceptionTimeoutRelated variable value in the Polly context.
-                        context[PollyContextKeyIsExceptionTimeoutRelated] = true;
+                        // The caller has cancelled the call (for example, the adapter is stopping): log nothing. The wait before the retry then ends the call with the cancellation.
+                        if (IsCallCancelledByCaller(context))
+                        {
+                            return;
+                        }
 
                         // Log the exception first so that full details are available for debugging if needed.
                         exceptionHelper.LogException(exception, NLogLogLevelName.Warn, DefaultErrorMessagePrefix);
 
                         // Log details of the exception handling policy.
-                        var callTimeout = (TimeSpan)context[PollyContextKeyRetryAttemptTimeoutTimeSpan];
-                        context[PollyContextKeyRetryAttemptNumber] = attemptNumber;
+                        var callTimeout = GetCallTimeoutTextFromContext(context);
                         logger.Warn($"{nameof(MyGeotabAPIResilienceHelper)} caught exception of type \'{exception.GetType().Name}\' with message \'{exception.Message}\'. Full details were logged immediately before this message. Geotab API call timeout was {callTimeout}. Retrying in {sleepDuration} (attempt {attemptNumber} of {MaxRetries}).");
                     }
                  );
         }
 
         /// <summary>
-        /// Creates an <see cref="AsyncTimeoutPolicy"/>. For exceptions that are timeout-related, the timeout will generally be calcualated as <paramref name="initialTimeoutSeconds"/> multiplied by the retry attempt number (up to <see cref="MaxTimeoutSeconds"/>). For exceptions that are NOT timeout-related, the timeout value will be 30 seconds for each of the first three retry attempts, 5 minutes for the next three retries and <see cref="MaxTimeoutSeconds"/> (1 hour) for each subsequent retry. 
-        /// </summary>
-        /// <param name="initialTimeoutSeconds">The initial timeout in seconds to be applied to the first attempt of the async delegate.</param>
-        static AsyncTimeoutPolicy CreateAsyncTimeoutPolicyForMyGeotabAPICalls(int initialTimeoutSeconds)
-        {
-            initialTimeoutSeconds = GetValidatedInitialTimeoutSeconds(initialTimeoutSeconds);
-
-            return Policy.TimeoutAsync(context => {
-                // Get the current retry attempt number.
-                int attemptNumber = 0;
-                if (context.ContainsKey(PollyContextKeyRetryAttemptNumber))
-                {
-                    attemptNumber = (int)context[PollyContextKeyRetryAttemptNumber];
-                }
-
-                // Determine whether the exception is timeout-related.
-                bool isExceptionTimeoutRelated = false;
-                if (context.ContainsKey(PollyContextKeyIsExceptionTimeoutRelated))
-                {
-                    isExceptionTimeoutRelated = (bool)context[PollyContextKeyIsExceptionTimeoutRelated];
-                }
-
-                // Calculate the timeout value to use for the next retry attempt.
-                int timeoutSeconds = 1;
-                if (isExceptionTimeoutRelated == true)
-                {
-                    timeoutSeconds = GetRetrySecondsForCurrentAttemptTimedOut(initialTimeoutSeconds, attemptNumber);
-                }
-                else
-                {
-                    timeoutSeconds = GetRetrySecondsForCurrentAttemptNotTimedOut(attemptNumber);
-                }
-
-                // Return the calcualted timeout value after storing it in the Polly context for use by the retry policies.
-                var retryAttemptTimeoutTimeSpan = TimeSpan.FromSeconds(timeoutSeconds);
-                context[PollyContextKeyRetryAttemptTimeoutTimeSpan] = retryAttemptTimeoutTimeSpan;
-                return retryAttemptTimeoutTimeSpan;
-            });
-        }
-
-        /// <summary>
-        /// Creates an <see cref="AsyncPolicyWrap"/> that includes <see cref="AsyncRetryPolicy"/>s for timeout-related and other exceptions encountered when making Geotab API calls. Exceptions that are known to be related to Geotab connectivity or outages (e.g. for maintenance windows) are ignored by these policies and continue to be handled by the pre-existing MyGeotab connectivivity loss handling logic. These retry policies are specifically for unhandled/unknown exceptions. Also includes a <see cref="AsyncTimeoutPolicy"/> that varies the timeout length for each retry attempt depending on whether the exception is determined to be timeout-related or not. 
+        /// Creates an <see cref="AsyncPolicyWrap"/> that includes <see cref="AsyncRetryPolicy"/>s for ServiceUnavailableExceptions and for other exceptions (timeouts included) encountered when making Geotab API calls. Exceptions that are known to be related to Geotab connectivity or outages (e.g. for maintenance windows) are ignored by these policies and continue to be handled by the pre-existing MyGeotab connectivivity loss handling logic. These retry policies are specifically for unhandled/unknown exceptions. The policies do not limit the duration of an attempt: each attempt is bounded by the call's own timeout (and the MyGeotab API client's request timeout), and a retry uses the same timeout. Execute each call with a <see cref="Context"/> created by <see cref="CreateContextForMyGeotabAPICall(int, CancellationToken)"/>.
         /// </summary>
         /// <typeparam name="TException">The type of <see cref="Exception"/> to be handled by the policy.</typeparam>
-        /// <param name="configuredTimeoutSeconds">The initial timeout in seconds to be applied to the first attempt of the async delegate (i.e. the first MyGeotab API call retry attempt).</param>
         /// <param name="exceptionHelper">The <see cref="ExceptionHelper"/> to be used for logging details of the <typeparam name="TException">.</param>
         /// <param name="logger">The logger to be used for logging any exception and retry-related information.</param>
         /// <returns></returns>
-        public static AsyncPolicyWrap CreateAsyncPolicyWrapForMyGeotabAPICalls<TException>(int configuredTimeoutSeconds, ExceptionHelper exceptionHelper, Logger logger) where TException : Exception
+        public static AsyncPolicyWrap CreateAsyncPolicyWrapForMyGeotabAPICalls<TException>(ExceptionHelper exceptionHelper, Logger logger) where TException : Exception
         {
-            var asyncRetryPolicyForMyGeotabAPICallsTimedOut = CreateAsyncRetryPolicyForMyGeotabAPICallsTimedOut<TException>(exceptionHelper, logger);
+            var asyncRetryPolicyForMyGeotabAPICallsServiceUnavailable = CreateAsyncRetryPolicyForMyGeotabAPICallsServiceUnavailable<TException>(exceptionHelper, logger);
             var asyncRetryPolicyForMyGeotabAPICallsNonTimedOut = CreateAsyncRetryPolicyForMyGeotabAPICallsNotTimedOut<TException>(exceptionHelper, logger);
-            var asyncTimeoutPolicy = CreateAsyncTimeoutPolicyForMyGeotabAPICalls(configuredTimeoutSeconds);
-            return Policy.WrapAsync(asyncRetryPolicyForMyGeotabAPICallsTimedOut, asyncRetryPolicyForMyGeotabAPICallsNonTimedOut, asyncTimeoutPolicy);
-        }
-
-        /// <summary>
-        /// Intended for use with exceptions that are NOT timeout-related. Returns a calculated timeout value, in seconds, based on the <paramref name="attemptNumber"/> value. For retry attempts 1-3, the timeout will be 30 seconds. For retry attempts 4-6, the timeout will be 5 minutes. All subsequent retry attempts will have a timeout of <see cref="MaxTimeoutSeconds"/>. 
-        /// </summary>
-        /// <param name="attemptNumber">The current retry attempt number.</param>
-        /// <returns></returns>
-        static int GetRetrySecondsForCurrentAttemptNotTimedOut(int attemptNumber)
-        {
-            const int TimeoutSecondsForAttemptRange1 = 30;
-            const int TimeoutSecondsForAttemptRange2 = 300;
-            int TimeoutSecondsForAttemptRange3 = MaxTimeoutSeconds;
-
-            if (attemptNumber < 1)
-            {
-                attemptNumber = 1;
-            }
-
-            if (attemptNumber < 4)
-            {
-                return TimeoutSecondsForAttemptRange1;
-            }
-            if (attemptNumber < 7)
-            {
-                return TimeoutSecondsForAttemptRange2;
-            }
-            return TimeoutSecondsForAttemptRange3;
-        }
-
-        /// <summary>
-        /// Intended for use with exceptions that are timeout-related. Returns a calculated timeout value, in seconds, based on the <paramref name="initialTimeoutSeconds"/> and <paramref name="attemptNumber"/> values. The <paramref name="initialTimeoutSeconds"/> may be adjsuted to ensure that it falls within the valid range of <see cref="MinTimeoutSeconds"/> to <see cref="MaxTimeoutSeconds"/>. The returned value will be <paramref name="initialTimeoutSeconds"/> multiplied by <paramref name="attemptNumber"/> or <see cref="MaxTimeoutSeconds"/> - whichever is lower.
-        /// </summary>
-        /// <param name="initialTimeoutSeconds">The initial timeout, in seconds, that should be applied on the first retry attempt.</param>
-        /// <param name="attemptNumber">The current retry attempt number.</param>
-        /// <returns></returns>
-        static int GetRetrySecondsForCurrentAttemptTimedOut(int initialTimeoutSeconds, int attemptNumber)
-        {
-            if (attemptNumber < 1)
-            {
-                attemptNumber = 1;
-            }
-
-            if (initialTimeoutSeconds < MinTimeoutSeconds)
-            { 
-                initialTimeoutSeconds = MinTimeoutSeconds;
-            }
-            if (initialTimeoutSeconds >= MaxTimeoutSeconds)
-            {
-                return MaxTimeoutSeconds;
-            }
-            int retrySecondsForCurrentAttempt = initialTimeoutSeconds * attemptNumber;
-            if (retrySecondsForCurrentAttempt > MaxTimeoutSeconds)
-            {
-                return MaxTimeoutSeconds;
-            }
-            return retrySecondsForCurrentAttempt;
-        }
-
-        /// <summary>
-        /// Ensures that <paramref name="initialTimeoutSeconds"/> falls within the allowed range. If <paramref name="initialTimeoutSeconds"/> is less than <see cref="MinTimeoutSeconds"/>, returns <see cref="MinTimeoutSeconds"/>. If <paramref name="initialTimeoutSeconds"/> is greater than <see cref="MaxTimeoutSeconds"/>, returns <see cref="MaxTimeoutSeconds"/>. Otherwise returns <paramref name="initialTimeoutSeconds"/>.
-        /// </summary>
-        /// <param name="initialTimeoutSeconds">The timeout value to be validated.</param>
-        /// <returns></returns>
-        static int GetValidatedInitialTimeoutSeconds(int initialTimeoutSeconds)
-        { 
-            if (initialTimeoutSeconds < MinTimeoutSeconds) 
-            {
-                return MinTimeoutSeconds;
-            }
-            if (initialTimeoutSeconds > MaxTimeoutSeconds) 
-            {
-                return MaxTimeoutSeconds;
-            }
-            return initialTimeoutSeconds;
+            return Policy.WrapAsync(asyncRetryPolicyForMyGeotabAPICallsServiceUnavailable, asyncRetryPolicyForMyGeotabAPICallsNonTimedOut);
         }
     }
 }

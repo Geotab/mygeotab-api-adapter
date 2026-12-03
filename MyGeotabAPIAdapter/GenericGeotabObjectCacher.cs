@@ -38,11 +38,20 @@ namespace MyGeotabAPIAdapter
         int feedResultsLimit = DefaultFeedResultsLimit;
         bool useGetFeed = true;
 
-        readonly List<T> geotabObjectsChangedInLastUpdate = new();
+        // The objects added to or updated in the cache by the last cache update (and, unless that update was a refresh, by any updates before it that failed part-way: see lastUpdateFailed), one entry per Id holding the latest version the update cached (a version left out of the cache, such as a ZoneStop Rule while zone stops are not tracked, does not replace an earlier one). An object saved again between two GetFeed calls of one update comes back in both, and the processors stage this collection: two versions of one record in one staged batch would leave the merge to choose between them by RecordLastChangedUtc, which rows mapped within the same microsecond can share.
+        readonly OrderedDictionary<Id, T> geotabObjectsChangedInLastUpdate = new();
+
+        // Whether the last update that called MyGeotab failed part-way. Each GetFeed call moves LastFeedVersion past the objects it returned, so the objects such an update cached are kept for the next update that completes to hand on; otherwise no processor would stage them before the next refresh. While it is set, GeotabObjectsChangedInLastUpdate shows nothing: a call that finds no update due must not hand on part of an update with the LastCacheOperationType of an earlier one.
+        bool lastUpdateFailed;
+
+        // The Ids of objects that MyGeotab returned but that were deliberately left out of the cache. Not cleared by a refresh, whose feed re-confirms each Id it returns.
+        readonly ConcurrentDictionary<Id, byte> idsExcludedFromCache = new();
 
         readonly IAdapterConfiguration adapterConfiguration;
         readonly IDateTimeHelper dateTimeHelper;
         readonly IMyGeotabAPIHelper myGeotabAPIHelper;
+        // The adapter's stop signal, which ends the MyGeotab API helper's retries, and the waits between them, of a call that is under way when the adapter stops.
+        readonly IAdapterStopTokens adapterStopTokens;
 
         readonly Logger logger = LogManager.GetCurrentClassLogger();
 
@@ -66,7 +75,7 @@ namespace MyGeotabAPIAdapter
         public ConcurrentDictionary<Id, T> GeotabObjectCache { get; private set; }
 
         /// <inheritdoc/>
-        public IEnumerable<T> GeotabObjectsChangedInLastUpdate { get => geotabObjectsChangedInLastUpdate; }
+        public IEnumerable<T> GeotabObjectsChangedInLastUpdate { get => lastUpdateFailed ? [] : geotabObjectsChangedInLastUpdate.Values; }
 
         /// <inheritdoc/>
         public string Id { get; private set; }
@@ -112,8 +121,9 @@ namespace MyGeotabAPIAdapter
         /// <summary>
         /// Initializes a new instance of the <see cref="GenericGeotabObjectCacher{T}"/> class.
         /// </summary>
-        public GenericGeotabObjectCacher(IAdapterConfiguration adapterConfiguration, IDateTimeHelper dateTimeHelper, IMyGeotabAPIHelper myGeotabAPIHelper)
+        public GenericGeotabObjectCacher(IAdapterConfiguration adapterConfiguration, IDateTimeHelper dateTimeHelper, IMyGeotabAPIHelper myGeotabAPIHelper, IAdapterStopTokens adapterStopTokens)
         {
+            this.adapterStopTokens = adapterStopTokens;
             this.adapterConfiguration = adapterConfiguration;
             this.dateTimeHelper = dateTimeHelper;
             this.myGeotabAPIHelper = myGeotabAPIHelper;
@@ -222,6 +232,12 @@ namespace MyGeotabAPIAdapter
         }
 
         /// <inheritdoc/>
+        public bool IsExcludedFromCache(Id id)
+        {
+            return id != null && idsExcludedFromCache.ContainsKey(id);
+        }
+
+        /// <inheritdoc/>
         public async Task UpdateGeotabObjectCacheAsync(CancellationTokenSource cancellationTokenSource, bool forceUpdate = false)
         {
             MethodBase methodBase = MethodBase.GetCurrentMethod();
@@ -233,8 +249,11 @@ namespace MyGeotabAPIAdapter
                 ValidateInitialized();
                 isUpdating = true;
 
-                // Clear the list of Geotab objects that have changed in the last update.
-                geotabObjectsChangedInLastUpdate.Clear();
+                // Clear the list of Geotab objects that have changed in the last update, unless that update failed part-way: its objects are carried into this one.
+                if (lastUpdateFailed == false)
+                {
+                    geotabObjectsChangedInLastUpdate.Clear();
+                }
 
                 // Process cache based on required cache operation type:
                 CacheOperationType requiredCacheOperationType = GetRequiredCacheOperationType();
@@ -243,7 +262,8 @@ namespace MyGeotabAPIAdapter
                     logger.Debug($"{typeParameterType.Name} cache force-update requested. Overriding interval gate.");
                     requiredCacheOperationType = CacheOperationType.Update;
                 }
-                else if (requiredCacheOperationType == CacheOperationType.None)
+
+                if (requiredCacheOperationType == CacheOperationType.None)
                 {
                     logger.Debug($"{typeParameterType.Name} cache not updated; {CacheUpdateIntervalMinutes} minutes have not passed since last update.");
                 }
@@ -258,7 +278,13 @@ namespace MyGeotabAPIAdapter
                         GeotabObjectCache.Clear();
                         LastFeedVersion = 0;
                         logger.Info($"{typeParameterType.Name} cache cleared.");
+
+                        // A refresh reads every object again, and the processors mark the rows missing from its changed objects deleted, so it carries nothing over from a failed update.
+                        geotabObjectsChangedInLastUpdate.Clear();
                     }
+
+                    // Set until this update completes.
+                    lastUpdateFailed = true;
 
                     // Populate the cache, adding new items and updating existing items with their changed counterparts from the database.  Repeat execution of the GetFeedAsync method until no more results are returned to ensure that the cache is complete and up-to-date.
                     FeedResult<T> feedResult = null;
@@ -278,7 +304,7 @@ namespace MyGeotabAPIAdapter
                                 // Use the GetFeed method for data retrieval.
                                 logger.Debug($"Calling GetFeedAsync<{typeParameterType.Name}>.");
                                 previousFeedVersion = LastFeedVersion;
-                                feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(LastFeedVersion, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks);
+                                feedResult = await myGeotabAPIHelper.GetFeedAsync<T>(LastFeedVersion, FeedResultsLimit, adapterConfiguration.TimeoutSecondsForMyGeotabTasks, adapterStopTokens.Stopping);
                                 LastFeedVersion = feedResult.ToVersion;
                                 logger.Debug($"GetFeedAsync<{typeParameterType.Name}> returned with {feedResult.Data.Count} records.");
                             }
@@ -288,7 +314,7 @@ namespace MyGeotabAPIAdapter
                                 logger.Debug($"Calling GetAsync<{typeParameterType.Name}>.");
                                 feedResult = new FeedResult<T>
                                 {
-                                    Data = await myGeotabAPIHelper.GetAsync<T>(null, adapterConfiguration.TimeoutSecondsForMyGeotabTasks)
+                                    Data = await myGeotabAPIHelper.GetAsync<T>(null, adapterConfiguration.TimeoutSecondsForMyGeotabTasks, adapterStopTokens.Stopping)
                                 };
                                 logger.Debug($"GetAsync<{typeParameterType.Name}> returned with {feedResult.Data.Count} records.");
                             }
@@ -311,7 +337,7 @@ namespace MyGeotabAPIAdapter
                                     }
                                 }
 
-                                // ZoneStop Rules should not be added to the cache if ZoneStops are not being tracked.
+                                // ZoneStop Rules should not be added to the cache if ZoneStops are not being tracked. Their Ids are recorded, so that their ExceptionEvents can be recognized.
                                 bool excludeItemFromCache = false;
                                 if (typeParameterType == typeof(Rule) && adapterConfiguration.TrackZoneStops == false)
                                 {
@@ -319,6 +345,12 @@ namespace MyGeotabAPIAdapter
                                     if (rule.BaseType == ExceptionRuleBaseType.ZoneStop)
                                     {
                                         excludeItemFromCache = true;
+                                        idsExcludedFromCache.TryAdd(rule.Id, 0);
+                                    }
+                                    else
+                                    {
+                                        // The Rule may have been a ZoneStop Rule when it was last returned.
+                                        idsExcludedFromCache.TryRemove(rule.Id, out _);
                                     }
                                 }
 
@@ -342,8 +374,8 @@ namespace MyGeotabAPIAdapter
                                         cacheRecordsAdded += 1;
                                     }
 
-                                    // Add the object to the list of Geotab objects that have changed in the last update.
-                                    geotabObjectsChangedInLastUpdate.Add(feedResultItem);
+                                    // Add the object to the Geotab objects that have changed in the last update, replacing any earlier version of it that this update cached.
+                                    geotabObjectsChangedInLastUpdate[feedResultItem.Id] = feedResultItem;
                                 }
                             }
                             if (UseGetFeed == false)
@@ -387,11 +419,13 @@ namespace MyGeotabAPIAdapter
 
                     // Set LastCacheOperationType so that consumers can know what operation was last performed on the cache.
                     LastCacheOperationType = requiredCacheOperationType;
+                    lastUpdateFailed = false;
                 }
-                isUpdating = false;
             }
             finally
             {
+                // Cleared even if the update fails, so that the cache doesn't go on reporting an update in progress.
+                isUpdating = false;
                 updateLock.Release();
             }
         }

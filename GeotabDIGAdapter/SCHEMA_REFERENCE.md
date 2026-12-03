@@ -56,7 +56,7 @@ This file is a concise, query-oriented reference to the Geotab DIG Adapter datab
 | View | Purpose |
 |------|---------|
 | [`vwStatsForLevel1DigMaintenance`](#vwstatsforlevel1digmaintenance) | The `gda` tables that may need Level 1 maintenance (statistics, and on PostgreSQL vacuuming) |
-| [`vwStatsForLevel2DigMaintenance`](#vwstatsforlevel2digmaintenance) | The `gda` indexes that may need Level 2 maintenance (reorganizing, rebuilding or reindexing) |
+| [`vwStatsForLevel2DigMaintenance`](#vwstatsforlevel2digmaintenance) | The `gda` indexes that may need Level 2 maintenance (reorganizing, rebuilding or reindexing); on PostgreSQL, with whether each index's bloat ratio was measured (`IndexBloatRatioMeasured`) |
 
 Both are read by the adapter's `DatabaseMaintenanceService` and are safe to query by hand. Their columns differ by provider, because the two engines expose different statistics.
 
@@ -70,15 +70,29 @@ Both are read by the adapter's `DatabaseMaintenanceService` and are safe to quer
 | Current UTC time | `SYSUTCDATETIME()` or `GETUTCDATE()` | `now() AT TIME ZONE 'UTC'` |
 | Boolean true/false | `1` / `0` | `true` / `false` |
 | Boolean type | `bit` | `boolean` |
-| Small integer (0-255) | `tinyint` | `smallint` |
+| Small integer (0-255) | `tinyint` | `smallint`, which also holds values outside 0-255; the eight such columns an integrator writes in the telemetry queues carry a `CHECK` constraint (see [Record-Specific Columns](#record-specific-columns)) |
 | Timestamp type | `datetime2(7)` | `timestamp without time zone` |
 | Binary data | `varbinary(max)` or `varbinary(239)` | `bytea` |
 | Large text | `nvarchar(max)` | `text` |
 | Unicode strings | `nvarchar(N)` | `varchar(N)` |
 | Identity column | `bigint IDENTITY(1,1)` | `bigint GENERATED ALWAYS AS IDENTITY` |
 | Filtered index | `WHERE ([Col] = 0)` | `WHERE "Col" = 0` |
-| Read-only table hint | `WITH (NOLOCK)` | *(not needed — MVCC)* |
+| Read-only table hint | `WITH (NOLOCK)`, in monitoring queries only, such as the [SELECT examples](#select-pending-records-by-device) below, where an approximate answer is acceptable (see [Using NOLOCK](#using-nolock-sql-server)) | *(not needed — MVCC)* |
 | Call stored procedure | `EXEC gda.spName @Param = value` | `SELECT * FROM gda."spName"(value)` |
+
+### Using NOLOCK (SQL Server)
+
+`WITH (NOLOCK)` lets a `SELECT` read a table without waiting for the row and page locks the adapter takes while it inserts, updates and deletes rows, and without holding up those writes. The cost is a dirty read, which matters because the adapter updates or deletes the rows of most `gda` tables:
+
+- **Every queue table** (`Q_<Name>`). The adapter marks rows as in progress when it claims them, and deletes each row once it has been delivered or moved to the fail table. The claim procedure itself moves rows that have used up their claim attempts to the fail table.
+- **`DeviceSubscriptions`, `ProvisionedDevices`, `DeviceSubscriptionGuardState` and `OServiceTracking`**, which the adapter updates in place.
+- **`DIGInvalidRecords`**, from which retention (`EnableAutomaticRetention`) deletes expired rows.
+
+On these tables a `NOLOCK` read can return a change that is later rolled back, or a change to several rows only part-applied. The fail tables (`Q_<Name>Fail`) and `DeviceSubscriptionHistory` only receive inserts, apart from retention (`EnableAutomaticRetention`), which removes whole partitions of the fail tables. A `NOLOCK` read of them can still return rows whose insert is later rolled back. On any table, a `NOLOCK` scan can also occasionally read a row twice, or skip it, while the row moves to another page: when an update moves it, when concurrent inserts split a page, or when Level 2 database maintenance reorganizes an index.
+
+`NOLOCK` does not avoid every lock. It still takes a schema-stability lock, so it waits for, and delays, the adapter's database maintenance: creating and retiring partitions, and rebuilding indexes offline. The adapter's other services are paused while that maintenance runs (see [README section 3.7](README.md#37-database-maintenance-and-retention)), so a long query that overlaps it holds up telemetry as well. Keep monitoring queries short, as the `TOP` examples are, and run long reports away from the maintenance runs.
+
+Most of the SQL Server monitoring queries in this document and in the [README](README.md) use `NOLOCK` deliberately: an approximate answer is acceptable there, and a short query does not hold up the adapter's inserts, updates and deletes. Do **not** use it when the result drives an action, such as deciding whether to clear the termination guard, choosing devices or records to update, re-insert or re-issue, or reading a queue table to drive your own processing. Read those at the default isolation level. `SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED` applies the same dirty read to every table the session reads, with the same caveats. PostgreSQL needs neither: under MVCC, its readers do not wait for writers and never see uncommitted changes. A long query there still delays the adapter's partition creation and retirement, which also run with the other services paused, so keep monitoring queries short on both engines.
 
 ---
 
@@ -230,7 +244,7 @@ Records the partitioning settings chosen by the **first** maintenance run, so th
 
 ### DigMaintenanceLogs
 
-One row per database maintenance run, written by the adapter's `DatabaseMaintenanceService`. The service reads back the latest Level 1 and Level 2 rows to decide when each is next due, so these rows are what space those runs out; they are also the only record in the database of when maintenance ran, and whether it succeeded.
+One row per database maintenance run, written by the adapter's `DatabaseMaintenanceService`. The service reads back the latest Level 1 and Level 2 rows to decide when each is next due, so these rows are what space those runs out; they are also the only record in the database of when maintenance ran, and whether it succeeded (a run in which tables or index operations failed without ending it counts as succeeded: see `Success`). On PostgreSQL, from version 5.3.0.0, [`vwStatsForLevel2DigMaintenance`](#vwstatsforlevel2digmaintenance) also reads the start date of the last successful Level 2 run, to decide which indexes on very large tables to measure that day; deleting those rows makes its next read measure all of them.
 
 | Column | MSSQL / PG Type | Nullable | Default | Description |
 |--------|----------------|----------|---------|-------------|
@@ -238,11 +252,11 @@ One row per database maintenance run, written by the adapter's `DatabaseMaintena
 | `MaintenanceTypeId` | smallint | NO | — | What ran — see [MaintenanceTypeId](#maintenancetypeid-digmaintenancelogs) |
 | `StartTimeUtc` | datetime2 / timestamp | NO | — | When the run started |
 | `EndTimeUtc` | datetime2 / timestamp | YES | — | When the run ended |
-| `Success` | bit / boolean | YES | — | Whether it completed. `false` records a run that failed, a Level 2 run skipped on PostgreSQL because `pgstattuple` was unusable, or a Level 2 run that could not start because the other services did not pause |
+| `Success` | bit / boolean | YES | — | Whether it completed. `false` records a run that failed, a Level 2 run skipped on PostgreSQL because `pgstattuple` was unusable, or a Level 2 run that could not start because the other services did not pause. Tables (Level 1) or index operations (Level 2) that failed without ending the run don't make it `false`: such a run is recorded as `true`, even when every one failed, and its completion warning in the adapter's log reports them |
 | `RecordLastChangedUtc` | datetime2 / timestamp | NO | — | When the row was written |
 
 **Indexes:**
-- `IX_DigMaintenanceLogs_MaintenanceTypeId_StartTimeUtc` — serves the one query the adapter issues against this table: the latest row of a given type.
+- `IX_DigMaintenanceLogs_MaintenanceTypeId_StartTimeUtc` — serves the one query the adapter issues against this table: the latest row of a given type. On PostgreSQL it also serves the Level 2 view's lookup of the last successful Level 2 run.
 - `IX_DigMaintenanceLogs_RecordLastChangedUtc` — on `RecordLastChangedUtc`.
 
 > **Retention writes two rows per run**, one for partition retirement, which runs while the other services are paused, and one for the `DIGInvalidRecords` sweep, which runs after they resume. The rows are small and few — a few dozen a day — and the table is never pruned.
@@ -285,13 +299,15 @@ One row per database maintenance run, written by the adapter's `DatabaseMaintena
 | `ProcessingStatus` | tinyint / smallint | NO | `0` | `0` = pending, `1` = in progress |
 | `ProcessingStartTimeUtc` | datetime2 / timestamp | YES | — | Set when claimed for processing |
 | `RetryCount` | tinyint / smallint | NO | `0` | Incremented on stale reclaim |
+| `ProvisioningRequestSentUtc` | datetime2 / timestamp | YES | — | Marks a record whose provisioning request may have reached MyAdmin (added in 5.3.0.0). The adapter sets it to the database's UTC time (`GETUTCDATE()` on SQL Server, `now() AT TIME ZONE 'UTC'` on PostgreSQL), in a write committed on its own, immediately before each attempt it sends, and only while the record is still held by the claim that took it; it clears it when MyAdmin rejects the attempt before processing it (HTTP 429, a connection that could not be made, or a session-expired answer), and when it releases the record to the queue. Recording the result deletes the record. The claim procedure never claims a record that carries it, and moves one whose mark is older than the stale threshold to `Q_ProvisionDevicesFail`. The last column of the table. Never set or clear it yourself |
 
 **Indexes:**
 - `IX_Q_ProvisionDevices_PendingWork` — Filtered index on `id` where `ProcessingStatus = 0`
 - `IX_Q_ProvisionDevices_RecordCreationTimeUtc` — Index on `RecordCreationTimeUtc`, the column the claim procedure orders by
-- `IX_Q_ProvisionDevices_Exhausted` — Filtered index on `id` where `RetryCount > 0`, for the exhausted-row sweep the claim procedure runs first
+- `IX_Q_ProvisionDevices_Exhausted` — Filtered index on `id` where `RetryCount > 0`, for the exhausted-row sweep the claim procedure runs
+- `IX_Q_ProvisionDevices_RequestSent` — Filtered (SQL Server) / partial (PostgreSQL) index on `id` where `ProvisioningRequestSentUtc IS NOT NULL`, for the statement that moves records marked as sent to the fail table, which the claim procedure runs first (added in 5.3.0.0)
 
-See [Why every queue table carries three indexes](#why-every-queue-table-carries-three-indexes).
+This table carries four indexes: the three every queue table carries — see [Why every queue table carries three indexes](#why-every-queue-table-carries-three-indexes) — and `_RequestSent`, which only this table has. The claim procedure runs the statement it serves before every claim, and in the healthy case that statement finds nothing: unindexed, it would read the whole queue to conclude so. The index holds only marked records, which on a healthy queue is at most the request in flight. The statement's explicit `ProvisioningRequestSentUtc IS NOT NULL` is what lets both planners match it.
 
 [↑ Table Inventory](#table-inventory)
 
@@ -316,7 +332,7 @@ Each queue table also has three indexes — `IX_Q_<Name>_PendingWork` on `id` fi
 
 ### Why every queue table carries three indexes
 
-All 13 queue tables carry the same three, because all 13 are read by the same two statements — the claim, and the exhausted-row sweep that runs immediately before it.
+All 13 queue tables carry the same three, because all 13 are read by the same two statements — the claim, and the exhausted-row sweep that runs immediately before it. `Q_ProvisionDevices` carries a fourth, `IX_Q_ProvisionDevices_RequestSent`, for a third statement only its claim procedure runs; see [Q_ProvisionDevices](#q_provisiondevices).
 
 | Index | Key | Filtered to | Serves |
 |-------|-----|-------------|--------|
@@ -340,6 +356,8 @@ The sweep compares `RetryCount` with a literal `> 0` as well as with its ceiling
 [↑ Table Inventory](#table-inventory)
 
 ### Record-Specific Columns
+
+Eight of these columns hold a value from 0 to 255: `Q_BluetoothRecords.DataType`, `Q_DriverChangeRecords.KeyType`, `Q_J1708FaultRecords` `MessageId`, `FailureModeIdentifier` and `OccurrenceCount`, and `Q_J1939FaultRecords` `FailureModeIdentifier`, `OccurrenceCount` and `SourceAddress`. The adapter reads each into a one-byte value, so a value outside 0-255 would make it unable to read the record, and with it the rest of the batch it was claimed in. Both engines refuse such a value at `INSERT`: SQL Server because the columns are `tinyint`, PostgreSQL, where they are `smallint`, by a `CHECK` constraint named `<table>_<column>_check` (since 5.3.0.0). Before 5.3.0.0, PostgreSQL accepted the value, and the adapter stopped each time it claimed the record. The 5.3.0.0 upgrade moves any such record already queued to the queue's fail table, with a `FailureReason` naming each column and value outside the range. The fail tables' copies of the eight columns carry no constraint, so they can hold such values: a fail table records what failed.
 
 #### Q_GpsRecords
 
@@ -385,7 +403,7 @@ The sweep compares `RetryCount` with a literal `> 0` as well as with its ceiling
 |--------|----------------|----------|-------------|
 | `Address` | varchar(17) | NO | Bluetooth MAC address |
 | `Data` | real | NO | Bluetooth data value |
-| `DataType` | tinyint / smallint | NO | Bluetooth data type identifier |
+| `DataType` | tinyint / smallint | NO | Bluetooth data type identifier; 0-255, refused otherwise (on PostgreSQL by a `CHECK` constraint since 5.3.0.0) |
 
 [↑ Table Inventory](#table-inventory)
 
@@ -393,7 +411,7 @@ The sweep compares `RetryCount` with a literal `> 0` as well as with its ceiling
 
 | Column | MSSQL / PG Type | Nullable | Description |
 |--------|----------------|----------|-------------|
-| `KeyType` | tinyint / smallint | NO | Driver key type (use `84` for Custom) |
+| `KeyType` | tinyint / smallint | NO | Driver key type (use `84` for Custom); 0-255, refused otherwise (on PostgreSQL by a `CHECK` constraint since 5.3.0.0) |
 | `DriverId` | varbinary(239) / bytea | NO | Driver key identifier, base64-encoded |
 
 [↑ Table Inventory](#table-inventory)
@@ -420,11 +438,11 @@ The sweep compares `RetryCount` with a literal `> 0` as well as with its ceiling
 
 | Column | MSSQL / PG Type | Nullable | Description |
 |--------|----------------|----------|-------------|
-| `MessageId` | tinyint / smallint | NO | J1708 MID |
+| `MessageId` | tinyint / smallint | NO | J1708 MID; 0-255, refused otherwise (on PostgreSQL by a `CHECK` constraint since 5.3.0.0) |
 | `ParameterId` | smallint | YES | J1708 PID |
 | `SubsystemId` | smallint | YES | J1708 SID |
-| `FailureModeIdentifier` | tinyint / smallint | NO | J1708 FMI |
-| `OccurrenceCount` | tinyint / smallint | NO | Number of fault occurrences |
+| `FailureModeIdentifier` | tinyint / smallint | NO | J1708 FMI; 0-255, refused otherwise (on PostgreSQL by a `CHECK` constraint since 5.3.0.0) |
+| `OccurrenceCount` | tinyint / smallint | NO | Number of fault occurrences; 0-255, refused otherwise (on PostgreSQL by a `CHECK` constraint since 5.3.0.0) |
 | `FaultStateActive` | bit / boolean | NO | Whether the fault is currently active |
 
 [↑ Table Inventory](#table-inventory)
@@ -434,9 +452,9 @@ The sweep compares `RetryCount` with a literal `> 0` as well as with its ceiling
 | Column | MSSQL / PG Type | Nullable | Description |
 |--------|----------------|----------|-------------|
 | `SuspectParameterNumber` | int / integer | NO | J1939 SPN |
-| `FailureModeIdentifier` | tinyint / smallint | NO | J1939 FMI |
-| `OccurrenceCount` | tinyint / smallint | NO | Number of fault occurrences |
-| `SourceAddress` | tinyint / smallint | NO | J1939 source address |
+| `FailureModeIdentifier` | tinyint / smallint | NO | J1939 FMI; 0-255, refused otherwise (on PostgreSQL by a `CHECK` constraint since 5.3.0.0) |
+| `OccurrenceCount` | tinyint / smallint | NO | Number of fault occurrences; 0-255, refused otherwise (on PostgreSQL by a `CHECK` constraint since 5.3.0.0) |
+| `SourceAddress` | tinyint / smallint | NO | J1939 source address; 0-255, refused otherwise (on PostgreSQL by a `CHECK` constraint since 5.3.0.0) |
 | `MalfunctionLamp` | bit / boolean | YES | Malfunction indicator lamp state |
 | `RedStopLamp` | bit / boolean | YES | Red stop lamp state |
 | `AmberWarningLamp` | bit / boolean | YES | Amber warning lamp state |
@@ -524,7 +542,7 @@ Single-row table (enforced by CHECK constraint: `id = 1`). Never DELETE from thi
 | Column | MSSQL / PG Type | Nullable | Default | Description |
 |--------|----------------|----------|---------|-------------|
 | `id` | int / integer | NO | `1` | Must always be `1` |
-| `NextResultKey` | int / integer | NO | `0` | Cursor for next page of results |
+| `NextResultKey` | bigint | NO | `0` | Cursor for next page of results. 64-bit, as the DIG API's result keys are (`int` / `integer` before 5.3.0.0); `0` means start from the beginning. On SQL Server its default constraint is named `DF_DIGInvalidRecordsCursor_NextResultKey`. |
 | `LastUpdatedUtc` | datetime2 / timestamp | NO | Current UTC | When the cursor was last updated |
 
 [↑ Table Inventory](#table-inventory)
@@ -695,11 +713,11 @@ The termination limit counts terminations over a rolling window. The merge proce
 | `IsTripped` | bit / boolean | NO | `false` | `true` once the termination limit has been tripped |
 | `TrippedDateTimeUtc` | datetime2 / timestamp | YES | — | When the limit was tripped |
 | `TrippedReason` | varchar(500) | YES | — | Why the limit was tripped |
-| `TrippedTerminationCount` | int / integer | YES | — | Terminations the refused batch would have applied |
+| `TrippedTerminationCount` | int / integer | YES | — | Terminations the batch that tripped the guard would have applied |
 | `TrippedWindowCount` | int / integer | YES | — | Terminations already recorded in the rolling window |
 | `RecordLastChangedUtc` | datetime2 / timestamp | NO | Current UTC | Last update timestamp |
 
-**To clear a tripped termination limit**, after confirming the terminations were legitimate:
+**To clear a tripped termination limit**, after confirming the terminations were legitimate. Read the guard row and the claimed instructions first, as *Sizing and clearing the termination guard* in [README section 3.1](README.md#31-device-subscriptions) describes, and note `TrippedDateTimeUtc`: this statement sets it to `NULL`, and re-issuing instructions that drained to the fail table needs it.
 
 ```sql
 -- SQL Server:
@@ -743,6 +761,14 @@ Each queue table has a claim procedure that atomically selects and locks a batch
 
 **Parameters:** every claim procedure above takes three — `@BatchSize INT`, `@StaleThresholdMinutes INT`, and the `RetryCount` ceiling at which a row is moved to that queue's fail table instead of being reclaimed forever. The ceiling is `@MaxClaimAttempts INT = NULL` on SQL Server and `p_max_claim_attempts integer` on PostgreSQL, which has **no default**, so a PostgreSQL caller must pass it explicitly. Passing `NULL` disables the cap on either provider. `@BatchSize` bounds the exhausted-row sweep as well as the claim itself, so both statements in these procedures are limited to the same number of rows per call.
 
+`spClaimQProvisionDevicesBatch` has a third statement, which runs first, and two extra predicates (since 5.3.0.0). They keep a device whose provisioning request may have reached MyAdmin from being provisioned a second time: MyAdmin carries a provisioning through, and bills it, whether or not the adapter is still waiting for the answer.
+
+- **First statement, run before every claim and whatever the claim ceiling is:** it moves up to `@BatchSize` rows `WHERE ProvisioningRequestSentUtc IS NOT NULL AND ProvisioningRequestSentUtc < <stale threshold>` (the stale threshold being the database's UTC time minus `@StaleThresholdMinutes`) to `Q_ProvisionDevicesFail`, and deletes them from the queue. On PostgreSQL it takes them in `id` order with `FOR UPDATE SKIP LOCKED`; on SQL Server it reads with `READPAST`. Their `FailureReason` reads, on one line: *"MyAdmin may already have provisioned (and billed) this device: a provisioning request for it was sent at `yyyy-MM-dd HH:mm:ss` UTC and its result was never recorded (the adapter stopped or failed before recording it). Check MyAdmin for a device provisioned to account '`ErpNo`' under product `ProductId` since then before queueing ThirdPartyId '`ThirdPartyId`' again."* When `ErpNo` is `NULL` or empty, *"account '…'"* reads *"its account (no ErpNo given)"*. There is no `[Source: …]` prefix. Only the mark's age is tested, not the claim's: one claim covers up to 5,000 devices sent one after another, so the device in flight may have been claimed long ago and marked seconds ago. The mark is always written after its claim, so a stale mark implies a stale claim.
+- **The exhausted-row sweep** gains `AND ProvisioningRequestSentUtc IS NULL`: a marked row whose mark is recent may be in flight on another instance, and once its mark is stale the first statement takes it, with a reason that *"Exceeded N claim attempts."* would hide.
+- **The claim** gains `AND ProvisioningRequestSentUtc IS NULL`, on both arms of its `OR` (pending, or claimed and stale). It is a residual predicate; the `_RecordCreationTimeUtc` index still drives the claim. Every row returned has `ProvisioningRequestSentUtc` `NULL`.
+
+The parameters and the result's shape are unchanged, apart from the new column in the returned rows.
+
 `spClaimQDeviceSubscriptionsBatch` differs from the others in ordering by `OrderingOrdinal, id` rather than by `RecordCreationTimeUtc, id`. Both end in `id` because neither leading column is unique — creation timestamps do not distinguish rows inserted together — but only the subscription queue needs ordering by the sequence the instructions were **issued** in, because only it can carry both a Subscribe and a Terminate for the same device.
 
 ### spMerge_stg_DeviceSubscriptions
@@ -764,18 +790,21 @@ Returns one row per rejected staged row plus a final summary row — see [Merge 
 
 ### spManageDigPartitions
 
-Creates the period partitions the 13 fail tables need, covering everything from `@MinDateTimeUtc` up to and beyond the current period. Called by the adapter's `DatabaseMaintenanceService`; safe to run manually, and a no-op when every needed partition already exists.
+Creates the period partitions the 13 fail tables need, covering everything from `@MinDateTimeUtc` up to and beyond the current period. Called by the adapter's `DatabaseMaintenanceService`; safe to run manually, and a call that finds every needed partition already there creates nothing.
 
 | Parameter | MSSQL / PG Type | Default | Description |
 |-----------|-----------------|---------|-------------|
 | `@MinDateTimeUtc` / `"MinDateTimeUtc"` | datetime2(7) / timestamp | — | The date to create partitions from |
 | `@PartitionInterval` / `"PartitionInterval"` | nvarchar(10) / text | — | `monthly`, `weekly` or `daily` |
+| `"MaxPartitionsToCreate"` (PostgreSQL only) | — / integer | `180` | The most partitions one call creates, counted across all the tables, in whole periods, oldest first, and always at least one period. `NULL` or less than 1 is refused. |
+
+**On PostgreSQL it works in batches and returns `boolean`.** One call creates at most `"MaxPartitionsToCreate"` partitions — with the 13 fail tables, the default of 180 is 13 periods, 169 partitions — and returns `true` when partitions remain to be created, or `false` when none do. Call it again, in a new transaction, until it returns `false`; the `DatabaseMaintenanceService` does, each call a statement of its own. A call that returns `true` has always created at least one partition: one that would otherwise return `true` having created none raises an error instead. The batches exist because PostgreSQL keeps every lock until the transaction ends, and creating a partition takes about five entries in the server's shared lock table (7,808 entries with the default settings, shared by every database on the server); before version 5.3.0.0 one call created everything in one transaction, which on the `daily` interval could need more entries than the server has. Version 5.3.0.0 dropped the two-argument function, which returned `void`; a call giving two arguments now means this one with the default cap. SQL Server's procedure is unchanged: one call creates everything and returns nothing.
 
 On its first successful run it writes [`DigPartitionInfo`](#digpartitioninfo). Afterwards it **refuses** a different `@PartitionInterval`, or a `@MinDateTimeUtc` earlier than the recorded one, because existing partitions were cut on the recorded values.
 
 Tables are discovered from the database catalog, so no table list is hardcoded and a record type added in a later release is covered without changing the procedure. A guard refuses any call that would create more than **2,000 periods for a single table**, which in practice means a mistyped `@MinDateTimeUtc` fails loudly instead of creating tens of thousands of partitions.
 
-On PostgreSQL the first run also drains the `DEFAULT` partition: at install every existing row is in it, and PostgreSQL rejects a new period partition that would overlap rows sitting there, so the rows are moved out and the `DEFAULT` reattached within one transaction.
+On PostgreSQL the first run also drains the `DEFAULT` partition: at install every existing row is in it, and PostgreSQL rejects a new period partition that would overlap rows sitting there, so the rows are moved out and the `DEFAULT` reattached within each call's transaction. A call moves only the rows of the periods it creates; a row dated in a period that a later call creates stays in `DEFAULT` until that call.
 
 ### spRetireDigPartitions
 
@@ -785,8 +814,13 @@ Removes partitions whose **entire** period precedes the cutoff. This is what rec
 |-----------|-----------------|---------|-------------|
 | `@OlderThan` / `"OlderThan"` | datetime2(7) / timestamp | — | The retention cutoff. `NULL`, or a value in the future, is refused. |
 | `@Execute` / `"Execute"` | bit / boolean | `0` / `false` | `0` reports what would be retired and changes nothing; `1` performs the retirement. |
+| `"MaxPartitionsToRetire"` (PostgreSQL only) | — / integer | `100` | The most partitions one call retires in Execute mode, a `DEFAULT` partition emptied counting as one. Report mode is not capped. `NULL` or less than 1 is refused, in report mode too. |
 
-Returns one row per object acted on (`Object`, `Action`, `Detail`), in both modes — so a dry run and a real run produce the same shape of output.
+Returns one row per object acted on or declined, then a summary row. On SQL Server the rows have three columns, `Object`, `Action` and `Detail`. On PostgreSQL they have a fourth, `MorePartitionsRemain` (boolean), the same on every row of one call.
+
+**On PostgreSQL, Execute mode works in batches.** One call retires at most `"MaxPartitionsToRetire"` partitions, oldest period first across all the tables, and the `DEFAULT` partitions after every period partition. `MorePartitionsRemain` is `true` when the call stopped because it reached that number, and nothing else: when what it retired was exactly the last of what was retirable, the next call finds nothing and returns `false`. Call it again, in a new transaction, until `MorePartitionsRemain` is `false`; the `DatabaseMaintenanceService` does, each call a statement of its own, and logs each call's rows as it returns. A call that stopped also ends its summary's `Action` with *"- more may remain; call again"*. The batches exist for the reason given under [spManageDigPartitions](#spmanagedigpartitions): detaching and dropping a partition takes about nine entries in the server's shared lock table, and before version 5.3.0.0 one call retired everything in one transaction. Version 5.3.0.0 dropped the two-argument function, which returned three columns; a call giving one or two arguments now means this one with the default cap.
+
+**Report mode and Execute mode no longer return the same rows on PostgreSQL.** Report mode removes nothing and takes no `DETACH` or `TRUNCATE` lock, so it is not capped: it reports everything retirable, which a run may take several Execute calls to retire, its `MorePartitionsRemain` is always `false`, and its summary's `Detail` says how many calls that is (*"At MaxPartitionsToRetire 100, a run needs about N call(s) …"*). On SQL Server nothing about the two modes changes.
 
 > **`@Execute = 0` is a true dry run** and the safe way to see exactly what a retention window would remove before enabling automatic retention on a database whose history matters.
 
@@ -796,9 +830,15 @@ Because a partition is only retired once all of it precedes the cutoff, records 
 
 ### fnDigIndexSpaceStats (PostgreSQL only)
 
-Returns `FreeSpace` and `TableLength` (both `bigint`, in bytes) for one index, measured by `public.pgstattuple()`. Takes the index's `oid`. Used by [`vwStatsForLevel2DigMaintenance`](#vwstatsforlevel2digmaintenance) and by nothing else.
+Returns `FreeSpace` and `TableLength` (both `bigint`, in bytes) for one index, measured by `public.pgstattuple()`. Takes the index's `oid`. Used by [`vwStatsForLevel2DigMaintenance`](#vwstatsforlevel2digmaintenance) and by nothing else. From version 5.3.0.0 the view calls it only for the indexes the catalog cannot rule out: those whose estimated bloat ratio exceeds 0.25, or that have no estimate, and, once a week, an index whose distinct count the statistics can't vouch for.
 
 The view calls this rather than `pgstattuple()` directly because this function resolves `pgstattuple()` only when it runs. That is what lets the schema be installed on a server where the `pgstattuple` extension is unavailable, lets the extension be installed later without re-creating the view, and stops `DROP EXTENSION pgstattuple` from dropping the view with it. It also reads each index once — as the MyGeotab API Adapter's equivalent view also does from its version 5.2.0.0, having read each index twice before.
+
+### fnStatsForLevel1DigMaintenance (SQL Server only)
+
+Returns the modification counter and last update time of each statistics object on a `gda` table, one row per statistics object (both values `NULL` for one never built). Takes no arguments. Used by [`vwStatsForLevel1DigMaintenance`](#vwstatsforlevel1digmaintenance) and by nothing else.
+
+It calls `sys.dm_db_stats_properties` once per statement, and only for `gda` statistics objects, so reading the view holds one call's memory at a time — which grows with that table's partition count — rather than memory that grows with the number of partitions times statistics objects, and in a database shared with the MyGeotab API Adapter it does not read that adapter's statistics. Before version 5.3.0.0 the view made every call in one statement. The MyGeotab API Adapter's equivalent view made the same change in its version 5.3.0.0.
 
 ---
 
@@ -810,7 +850,7 @@ Both views are scoped to the `gda` schema, on both providers. From version 5.2.0
 
 ### vwStatsForLevel1DigMaintenance
 
-**SQL Server** — tables with more than 1,000 modifications since their statistics were last updated. The adapter runs `UPDATE STATISTICS` on those whose `PctModsSinceLastStatsUpdate` exceeds 10.
+**SQL Server** — tables with more than 1,000 modifications since their statistics were last updated. The adapter runs `UPDATE STATISTICS` on those whose `PctModsSinceLastStatsUpdate` exceeds 10. The modification counters are read through [`fnStatsForLevel1DigMaintenance`](#fnstatsforlevel1digmaintenance-sql-server-only).
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -835,7 +875,7 @@ Both views are scoped to the `gda` schema, on both providers. From version 5.2.0
 
 ### vwStatsForLevel2DigMaintenance
 
-**SQL Server** — index partitions more than 10 percent fragmented. The adapter rebuilds the whole index where `PctHighFragPartitions` exceeds 50; otherwise it rebuilds a partition more than 30 percent fragmented and reorganizes one more than 10 percent fragmented. A live `Q_*` queue's index is only ever reorganized, never rebuilt. Reading this view reads the pages above each `gda` index's leaf level (`sys.dm_db_index_physical_stats` in `LIMITED` mode, in-row data only) and reports each partition's leaf-level fragmentation - what `REORGANIZE` and `REBUILD` act on; it is scoped so that it reads **no other schema's** indexes, not merely so that it returns none.
+**SQL Server** — index partitions more than 10 percent fragmented. The adapter rebuilds the whole index where `PctHighFragPartitions` exceeds 50; otherwise it rebuilds a partition more than 30 percent fragmented and reorganizes one more than 10 percent fragmented. A live `Q_*` queue's index is only ever reorganized, never rebuilt. Reading this view reads the pages above each `gda` index's leaf level (`sys.dm_db_index_physical_stats` in `LIMITED` mode, in-row data only) and reports each partition's leaf-level fragmentation - what `REORGANIZE` and `REBUILD` act on; it is scoped so that it reads **no other schema's** indexes, not merely so that it returns none. XML and spatial indexes, and indexes other than columnstore indexes whose `ALLOW_PAGE_LOCKS` is `OFF`, are left out, and so never maintained: Level 2 can't rebuild or reorganize one partition of an XML or spatial index, or reorganize an index without page locks. The adapter creates none of them; before version 5.3.0.0 one such index, added by hand, could make every Level 2 run fail.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -847,7 +887,7 @@ Both views are scoped to the `gda` schema, on both providers. From version 5.2.0
 | `TotalPartitions`, `HighFragPartitions` | int | Partitions of the whole index, and those more than 30 percent fragmented |
 | `PctHighFragPartitions` | float | `HighFragPartitions` as a **percentage** of `TotalPartitions` |
 
-**PostgreSQL** — every `gda` index, with no threshold of its own. The adapter runs `REINDEX` on those whose `IndexBloatRatio` exceeds 0.3 and whose `IndexSize` exceeds 1,000 bytes. Reading it reads every `gda` index in full, and **raises an error unless `pgstattuple` is installed and `geotabdigadapter_client` may execute it**; the adapter checks both first, and skips Level 2 with a warning when either is missing. An index on a partitioned table is not listed itself, but the index on each of its partitions is.
+**PostgreSQL** — every valid `gda` B-tree index, the only kind the adapter creates. Every other index is left out, and so never maintained: one of another type, such as BRIN, GIN, SP-GiST, hash or GiST, for which `pgstattuple` raises an error (for hash and GiST, on PostgreSQL minor releases before November 2025), and an invalid index (one a failed `CREATE INDEX CONCURRENTLY` or `REINDEX INDEX CONCURRENTLY` leaves behind), which it refuses; before version 5.3.0.0 one such index, added by hand, made every read of the view, and so every Level 2 run, fail. The adapter drops the leftovers of its own concurrent rebuilds before it reads the view. The adapter runs `REINDEX` on those whose `IndexBloatRatio` exceeds 0.3 and whose `IndexSize` exceeds 1,000 bytes, and only where `IndexBloatRatioMeasured` is true. `pgstattuple` reads an index in full, so from version 5.3.0.0 the view first estimates, from the catalog alone (`pg_class`, `pg_index`, `pg_attribute`, `pg_type`, `pg_stats`), the most free space each index could hold, and measures with `pgstattuple` (through [`fnDigIndexSpaceStats`](#fndigindexspacestats-postgresql-only)) only an index whose estimate exceeds 0.25, or that has none: one that is partial, is on a table never vacuumed or analyzed, has a key column without statistics, is not unique on NOT NULL columns and has a key column whose `n_distinct` has been set by hand, or whose entries the estimate finds would fill its pages; and every index on a server whose page size is not 8192 bytes. The estimate is designed to err high, so that every index over 0.3 is measured; the gap between 0.25 and 0.3 absorbs a row count in the catalog about 7% too high, but not statistics that are wrong in other ways (an `n_distinct` reset without a new `ANALYZE`, say). One kind of index has a schedule of its own: a non-unique index, or one with a nullable key, on a table of more than about 45 million rows (at the default statistics target of 100), whose distinct keys `ANALYZE`'s sample can't count reliably. Measuring every such index on every run would read most of a large database's indexes, so it is measured when its estimate exceeds 0.25, and otherwise once its own day of the week (UTC; a different day for different indexes) has come round since the last successful Level 2 run in [`DigMaintenanceLogs`](#digmaintenancelogs): once a week on the daily default, and on every run when runs are a week or more apart, or none has succeeded yet. If its estimate is too low, its rebuild can come up to a week late, or another week each time the run that measures it stops at the maintenance window's end before reaching it. The day is worked out from the run's `StartTimeUtc`, written by the adapter's clock, and the database server's clock: keep the two in step. Before version 5.3.0.0, reading the view read every `gda` index in full. It **raises an error unless `pgstattuple` is installed and `geotabdigadapter_client` may execute it**, as soon as it measures an index; the adapter checks both first, and skips Level 2 with a warning when either is missing. An index on a partitioned table is not listed itself, but the index on each of its partitions is.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -855,7 +895,8 @@ Both views are scoped to the `gda` schema, on both providers. From version 5.2.0
 | `SchemaName`, `TableName`, `IndexName` | name | Always `gda` for `SchemaName` |
 | `IndexSizeText` | text | Size, formatted for reading |
 | `IndexSize` | bigint | Size in bytes |
-| `IndexBloatRatio` | double precision | Free space as a **ratio** of the index's size |
+| `IndexBloatRatio` | double precision | Free space as a **ratio** of the index's size: measured by `pgstattuple` where `IndexBloatRatioMeasured` is true, and otherwise the estimate worked out from the catalog |
+| `IndexBloatRatioMeasured` | boolean | Whether `pgstattuple` measured `IndexBloatRatio`. The adapter rebuilds only a measured index. Added in version 5.3.0.0 |
 
 ---
 
@@ -864,7 +905,7 @@ Both views are scoped to the `gda` schema, on both providers. From version 5.2.0
 All examples show **PostgreSQL** syntax first, then **SQL Server** syntax. Columns with defaults (`id`, `RecordCreationTimeUtc`, `RecordLastChangedUtc`, `ProcessingStatus`, `RetryCount`) are omitted from INSERT statements — the database sets them automatically.
 
 > [!IMPORTANT]
-> **On SQL Server, run `SET QUOTED_IDENTIFIER ON;` first — for every example below, not just the subscription ones.** The `gda` schema has 31 filtered indexes: every queue table carries two of them (`IX_Q_<Name>_PendingWork` and `IX_Q_<Name>_Exhausted`), the device provisioning workflow's `ProvisionedDevices` carries one (`IX_ProvisionedDevices_PendingDIGReadiness`), and the subscription workflow's `DeviceSubscriptions` carries one (`IX_DeviceSubscriptions_GeotabSerialNumber_Active`) and `DeviceSubscriptionHistory` three (`IX_DeviceSubscriptionHistory_Terminations`, `IX_DeviceSubscriptionHistory_TerminateByIdentifier` and `IX_DeviceSubscriptionHistory_TerminateBySerial`). Ad-hoc DML against a table with a filtered index fails with **Msg 1934** unless the session has that option set. `sqlcmd` does not set it; SQL Server Management Studio and Azure Data Studio do, which is why the same statement can work in one tool and fail in another. Under `sqlcmd` the `SET` must also be in its own batch, before a `GO`.
+> **On SQL Server, run `SET QUOTED_IDENTIFIER ON;` first — for every example below, not just the subscription ones.** The `gda` schema has 32 filtered indexes: every queue table carries two of them (`IX_Q_<Name>_PendingWork` and `IX_Q_<Name>_Exhausted`), `Q_ProvisionDevices` a third (`IX_Q_ProvisionDevices_RequestSent`), the device provisioning workflow's `ProvisionedDevices` carries one (`IX_ProvisionedDevices_PendingDIGReadiness`), and the subscription workflow's `DeviceSubscriptions` carries one (`IX_DeviceSubscriptions_GeotabSerialNumber_Active`) and `DeviceSubscriptionHistory` three (`IX_DeviceSubscriptionHistory_Terminations`, `IX_DeviceSubscriptionHistory_TerminateByIdentifier` and `IX_DeviceSubscriptionHistory_TerminateBySerial`). Ad-hoc DML against a table with a filtered index fails with **Msg 1934** unless the session has that option set. `sqlcmd` does not set it; SQL Server Management Studio and Azure Data Studio do, which is why the same statement can work in one tool and fail in another. Under `sqlcmd` the `SET` must also be in its own batch, before a `GO`.
 >
 > **Only the two subscription examples below repeat the `SET` inline.** That is to keep the other examples readable, not because they are exempt — every SQL Server example in this section needs it, including the `UPDATE`s at the end. Its absence further down is a formatting choice and not a signal.
 
@@ -1209,19 +1250,25 @@ GROUP BY [ProcessingStatus];
 
 ### UPDATE: Reset stale provisioning claims
 
+Only records **not** marked as sent (`ProvisioningRequestSentUtc IS NULL`) may be reset. A marked record's provisioning request may have reached MyAdmin, which may already have provisioned, and billed, the device: resetting it, or clearing its mark, would send that request again and provision a second device. Leave marked records alone. The claim procedure moves each one to `Q_ProvisionDevicesFail` by itself, once 30 minutes have passed since its mark. Then check MyAdmin, as its `FailureReason` says: a device MyAdmin did not provision is queued again with a new `INSERT` (see [INSERT: Q_ProvisionDevices](#insert-q_provisiondevices)); one it did provision is recorded in `ProvisionedDevices` with its serial number, and not queued again (see [README Section 3.2](README.md#32-device-provisioning)).
+
 ```sql
 -- PostgreSQL
 UPDATE gda."Q_ProvisionDevices"
 SET "ProcessingStatus" = 0, "ProcessingStartTimeUtc" = NULL
 WHERE "ProcessingStatus" = 1
-  AND "ProcessingStartTimeUtc" < (now() AT TIME ZONE 'UTC') - INTERVAL '30 minutes';
+  AND "ProcessingStartTimeUtc" < (now() AT TIME ZONE 'UTC') - INTERVAL '30 minutes'
+  AND "ProvisioningRequestSentUtc" IS NULL;
 
 -- SQL Server
 UPDATE [gda].[Q_ProvisionDevices]
 SET [ProcessingStatus] = 0, [ProcessingStartTimeUtc] = NULL
 WHERE [ProcessingStatus] = 1
-  AND [ProcessingStartTimeUtc] < DATEADD(MINUTE, -30, GETUTCDATE());
+  AND [ProcessingStartTimeUtc] < DATEADD(MINUTE, -30, GETUTCDATE())
+  AND [ProvisioningRequestSentUtc] IS NULL;
 ```
+
+The claim procedure reclaims these records by itself once their claim is 30 minutes old, so this query is rarely needed.
 
 ### UPDATE: Reset invalid records cursor
 

@@ -4,7 +4,7 @@ using MyGeotabAPIAdapter.Database.Models;
 using MyGeotabAPIAdapter.Helpers;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -29,7 +29,7 @@ namespace MyGeotabAPIAdapter.Database.Caches
 
         // Polly-related items:
         const int MaxRetries = 10;
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         protected readonly ConcurrentDictionary<long, T> objectCache = new();
         readonly ConcurrentDictionary<string, long> geotabIdCache = new();
@@ -42,10 +42,11 @@ namespace MyGeotabAPIAdapter.Database.Caches
         readonly SemaphoreSlim initializationLock = new(1, 1);
         bool isInitialized;
         bool isInternalUpdate;
-        bool isUpdating = false;
         DateTime lastUpdated;
+        readonly SemaphoreSlim updateLock = new(1, 1);
         readonly AsyncReaderWriterLock asyncReaderWriterLock = new(null);
 
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IDateTimeHelper dateTimeHelper;
         readonly IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> context;
         readonly Logger logger = LogManager.GetCurrentClassLogger();
@@ -78,7 +79,7 @@ namespace MyGeotabAPIAdapter.Database.Caches
         }
 
         /// <inheritdoc/>
-        public bool IsUpdating { get => isUpdating; }
+        public bool IsUpdating { get => updateLock.CurrentCount == 0; }
 
         /// <inheritdoc/>
         public DateTime LastUpdated { get => lastUpdated; }
@@ -90,12 +91,13 @@ namespace MyGeotabAPIAdapter.Database.Caches
         }
 
         /// <summary>
-        /// Initializes a new instance of the <see cref="AdapterGenericDbObjectCache{T}"/> class.
+        /// Initializes a new instance of the <see cref="AdapterGenericDbObjectCache{T}"/> class. The optional <see cref="IAdapterStopTokens"/>, which dependency injection supplies where the adapter registers one, ends the retries of a cache update when the adapter stops (see <see cref="UpdateAsync(bool, IList{T})"/>); without it, an update retries until it succeeds, as before.
         /// </summary>
-        public AdapterGenericDbObjectCache(IDateTimeHelper dateTimeHelper, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> context)
+        public AdapterGenericDbObjectCache(IDateTimeHelper dateTimeHelper, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> context, IAdapterStopTokens adapterStopTokens = null)
         {
             lastUpdated = defaultDateTime;
             this.dateTimeHelper = dateTimeHelper;
+            this.adapterStopTokens = adapterStopTokens;
 
             this.context = context;
             logger.Debug($"{nameof(IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext>)} [Id: {context.Id}] associated with {CurrentClassName}.");
@@ -105,15 +107,19 @@ namespace MyGeotabAPIAdapter.Database.Caches
         }
 
         /// <summary>
-        /// *** UNIT TESTING CONSTRUCTOR *** This constructor is designed for unit testing only. It accepts an additional <see cref="IBaseRepository{T}"/> input, which may be a test class. Under normal operation, a <see cref="BaseRepository{T}"/> is created and used within this class when required. Under normal operation, the other constructor should be used in conjunction with Dependency Injection.
+        /// *** UNIT TESTING CONSTRUCTOR *** This constructor is designed for unit testing only. It accepts an additional <see cref="IBaseRepository{T}"/> input, which may be a test class. Under normal operation, a <see cref="BaseRepository{T}"/> is created and used within this class when required. Under normal operation, the other constructor should be used in conjunction with Dependency Injection. The optional <see cref="IAdapterStopTokens"/> is as for the other constructor.
         /// </summary>
-        public AdapterGenericDbObjectCache(IDateTimeHelper dateTimeHelper, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> context, IBaseRepository<T> testDbEntityRepo)
+        public AdapterGenericDbObjectCache(IDateTimeHelper dateTimeHelper, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> context, IBaseRepository<T> testDbEntityRepo, IAdapterStopTokens adapterStopTokens = null)
         {
             lastUpdated = defaultDateTime;
             this.dateTimeHelper = dateTimeHelper;
+            this.adapterStopTokens = adapterStopTokens;
 
             this.context = context;
             logger.Debug($"{nameof(IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext>)} [Id: {context.Id}] associated with {CurrentClassName}.");
+
+            // Setup a database transaction retry policy.
+            asyncRetryPolicyForDatabaseTransactions = DatabaseResilienceHelper.CreateAsyncRetryPolicyForDatabaseTransactions<Exception>(logger);
 
             dbEntityRepo = testDbEntityRepo;
         }
@@ -238,94 +244,99 @@ namespace MyGeotabAPIAdapter.Database.Caches
             ValidateInitialized();
 
             // Abort if this UpdateAsync method is already in the process of being executed (e.g. called via one of the Get methods).
-            if (isUpdating)
+            if (!await updateLock.WaitAsync(0))
             {
                 return;
             }
 
-            isUpdating = true;
-
-            // Perform cache update using database entity repository.
-            var objectCacheUpdated = false;
-            IEnumerable<T>? dbEntities = null;
-
-            // First query the database for any updated entities.
-            using (var cancellationTokenSource = new CancellationTokenSource())
+            // The lock is released even if the update fails, so that a failure doesn't stop the cache from being updated again.
+            try
             {
-                if (dbEntityRepo == null)
+                // Perform cache update using database entity repository.
+                var objectCacheUpdated = false;
+                IEnumerable<T>? dbEntities = null;
+
+                // First query the database for any updated entities.
+                using (var cancellationTokenSource = new CancellationTokenSource())
                 {
-                    dbEntityRepo = new BaseRepository<T>(context);
+                    if (dbEntityRepo == null)
+                    {
+                        dbEntityRepo = new BaseRepository<T>(context);
+                    }
+
+                    // The adapter's stop ends the retries: the policy throws an OperationCanceledException out of its wait between attempts, or before the next attempt, which reaches the read that triggered this update. The query's own command is not cancelled. lastUpdated is not advanced, and updateLock is released below.
+                    await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
+                    {
+                        using (var uow = context.CreateUnitOfWork(database))
+                        {
+                            // Load every dbEntity changed since defaultDateTime on every update, not only those changed since lastUpdated. That leaves out only rows stamped with exactly defaultDateTime: the sentinel rows (see AdapterDbSentinelIdsForMYGKnownIds) as the schema scripts add them, until a merge marks them deleted with every other row missing from MyGeotab and re-stamps them. A query for only those changed since lastUpdated could miss rows. lastUpdated is taken from this host's clock after the read, while a row is stamped before its transaction commits, mostly by the adapter as it builds the row and for some writes by the database's clock; a row that commits after an update has read the table, or whose stamp comes from a clock behind this host's, can carry a stamp earlier than lastUpdated. It would also return nothing for an unchanged table, which doesn't advance lastUpdated, so every lookup after the update interval would query the database again.
+                            dbEntities = await dbEntityRepo.GetAllAsync(cancellationTokenSource, null, defaultDateTime);
+                        }
+                    }, new Context(), adapterStopTokens?.Stopping ?? CancellationToken.None);
                 }
 
-                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                // If no entities were found (the table is empty, or holds only rows stamped with exactly defaultDateTime), don't continue. lastUpdated is left as it is, so such a table is queried again on the next lookup.
+                if (dbEntities == null || dbEntities.Any() == false)
                 {
-                    using (var uow = context.CreateUnitOfWork(database))
-                    {
-                        // Get any dbEntities that have been updated since the last time this GenericDbObjectCache was updated. If this is the first time this method has been called since application startup, all dbEntities will be loaded into the cache.
-                        dbEntities = await dbEntityRepo.GetAllAsync(cancellationTokenSource, null, lastUpdated);
-                    }
-                }, new Context());
-            }
+                    return;
+                }
 
-            // If no updated entities were found in the database, don't continue.
-            if (dbEntities == null || dbEntities.Any() == false)
-            {
-                isUpdating = false;
-                return;
-            }
-
-            // Updated entities were found in the database. Update the objectCache with them.
-            using (await asyncReaderWriterLock.WriteLockAsync())
-            {
-                foreach (var dbEntity in dbEntities)
+                // Update the objectCache with the entities found in the database.
+                using (await asyncReaderWriterLock.WriteLockAsync())
                 {
-                    // If the dbEntity is already in the objectCache, remove it so that it can be replaced with the new one.
-                    if (objectCache.ContainsKey(dbEntity.id))
+                    foreach (var dbEntity in dbEntities)
                     {
-                        if (!objectCache.TryRemove(dbEntity.id, out T retrievedValue))
+                        // If the dbEntity is already in the objectCache, remove it so that it can be replaced with the new one.
+                        if (objectCache.ContainsKey(dbEntity.id))
                         {
-                            throw new Exception($"Unable to remove {typeParameterType.Name} with id \"{dbEntity.id}\" from objectCache.");
+                            if (!objectCache.TryRemove(dbEntity.id, out T retrievedValue))
+                            {
+                                throw new Exception($"Unable to remove {typeParameterType.Name} with id \"{dbEntity.id}\" from objectCache.");
+                            }
+                        }
+
+                        // Add the dbEntity to the objectCache.
+                        if (!objectCache.TryAdd(dbEntity.id, dbEntity))
+                        {
+                            throw new Exception($"Unable to add {typeParameterType.Name} with id \"{dbEntity.id}\" to objectCache.");
+                        }
+
+                        // Add or update the geotabIdCache.
+                        _ = geotabIdCache.AddOrUpdate(dbEntity.GeotabId, dbEntity.id,
+                            (geotabId, existingEntityId) =>
+                            {
+                                // If this delegate is invoked, then the key already exists. Validate against duplicates to ensure we don't add another item to the geotabIdCache that has the same GeotabId, but a different Id.
+                                if (dbEntity.id != existingEntityId)
+                                {
+                                    throw new ArgumentException($"A {typeParameterType.Name} with GeotabId \"{dbEntity.GeotabId}\" already exists objectCache. Duplicates are not allowed. The existing {typeParameterType.Name} has an Id of \"{existingEntityId}\". The {typeParameterType.Name} with the same GeotabId that cannot be added to the objectCache has an Id of \"{dbEntity.id}\".");
+                                }
+                                // Nothing to do here, since the Id is the only updatable property.
+                                return existingEntityId;
+                            });
+                    }
+                    objectCacheUpdated = true;
+
+                    // If there were any updates, build the objectCacheCurrentValuesList so that it doesn't need to be built unnecessarily every time the GetObjectsAsync() method is executed.
+                    if (objectCacheUpdated == true)
+                    {
+                        objectCacheCurrentValuesList = new List<T>();
+                        var objectEnumerator = objectCache.GetEnumerator();
+                        objectEnumerator.Reset();
+                        while (objectEnumerator.MoveNext())
+                        {
+                            var currentKVP = objectEnumerator.Current;
+                            var currentObject = currentKVP.Value;
+                            objectCacheCurrentValuesList.Add(currentObject);
                         }
                     }
-
-                    // Add the dbEntity to the objectCache.
-                    if (!objectCache.TryAdd(dbEntity.id, dbEntity))
-                    {
-                        throw new Exception($"Unable to add {typeParameterType.Name} with id \"{dbEntity.id}\" to objectCache.");
-                    }
-
-                    // Add or update the geotabIdCache.
-                    _ = geotabIdCache.AddOrUpdate(dbEntity.GeotabId, dbEntity.id,
-                        (geotabId, existingEntityId) =>
-                        {
-                            // If this delegate is invoked, then the key already exists. Validate against duplicates to ensure we don't add another item to the geotabIdCache that has the same GeotabId, but a different Id.
-                            if (dbEntity.id != existingEntityId)
-                            {
-                                throw new ArgumentException($"A {typeParameterType.Name} with GeotabId \"{dbEntity.GeotabId}\" already exists objectCache. Duplicates are not allowed. The existing {typeParameterType.Name} has an Id of \"{existingEntityId}\". The {typeParameterType.Name} with the same GeotabId that cannot be added to the objectCache has an Id of \"{dbEntity.id}\".");
-                            }
-                            // Nothing to do here, since the Id is the only updatable property.
-                            return existingEntityId;
-                        });
                 }
-                objectCacheUpdated = true;
 
-                // If there were any updates, build the objectCacheCurrentValuesList so that it doesn't need to be built unnecessarily every time the GetObjectsAsync() method is executed.
-                if (objectCacheUpdated == true)
-                {
-                    objectCacheCurrentValuesList = new List<T>();
-                    var objectEnumerator = objectCache.GetEnumerator();
-                    objectEnumerator.Reset();
-                    while (objectEnumerator.MoveNext())
-                    {
-                        var currentKVP = objectEnumerator.Current;
-                        var currentObject = currentKVP.Value;
-                        objectCacheCurrentValuesList.Add(currentObject);
-                    }
-                }
+                lastUpdated = DateTime.UtcNow;
             }
-
-            lastUpdated = DateTime.UtcNow;
-            isUpdating = false;
+            finally
+            {
+                updateLock.Release();
+            }
         }
 
         /// <summary>

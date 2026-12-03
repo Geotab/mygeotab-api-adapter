@@ -79,9 +79,12 @@
 -- DELETE FROM gda."DIGInvalidRecords";
 -- DELETE FROM gda."DIGInvalidRecordsCursor";
 
--- -- Database maintenance log. Clearing it means only that Level 1 and Level 2
--- -- are treated as never having run, so each runs on the next iteration. Partition
--- -- management and retention keep their own schedule, in memory, which a restart resets.
+-- -- Database maintenance log. Clearing it means that Level 1 and Level 2 are
+-- -- treated as never having run, so each runs on the next iteration, and that the
+-- -- next Level 2 run measures every index the Level 2 view otherwise measures once a
+-- -- week (one whose distinct count ANALYZE can't vouch for), which on a large
+-- -- database can be most of its indexes. Partition management and retention keep
+-- -- their own schedule, in memory, which a restart resets.
 -- DELETE FROM gda."DigMaintenanceLogs";
 
 -- -- Step 2: Restart identity sequences:

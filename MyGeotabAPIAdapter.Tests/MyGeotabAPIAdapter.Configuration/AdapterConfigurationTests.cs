@@ -32,6 +32,10 @@ namespace MyGeotabAPIAdapter.Tests
         const string ArgNameStatusDataLocationServiceOperationMode = "AppSettings:DataEnhancementServices:StatusData:StatusDataLocationServiceOperationMode";
         const string ArgNameFaultDataLocationServiceOperationMode = "AppSettings:DataEnhancementServices:FaultData:FaultDataLocationServiceOperationMode";
         const string ArgNameLevel2DatabaseMaintenanceWindowStartTimeUTC = "DatabaseSettings:Level2DatabaseMaintenanceWindowStartTimeUTC";
+        const string ArgNameEnableBatchManifest = "AppSettings:CloudAnalyticsPublisher:EnableBatchManifest";
+        const string ArgNameManifestMaxAgeDays = "AppSettings:CloudAnalyticsPublisher:ManifestMaxAgeDays";
+        const string ArgNameTimeoutSecondsForDatabaseTasks = "AppSettings:GeneralSettings:TimeoutSecondsForDatabaseTasks";
+        const string ArgNameTimeoutSecondsForMyGeotabTasks = "AppSettings:GeneralSettings:TimeoutSecondsForMyGeotabTasks";
 
         /// <summary>
         /// Builds an <see cref="AdapterConfiguration"/> from the shipped configuration file, with the supplied
@@ -195,6 +199,117 @@ namespace MyGeotabAPIAdapter.Tests
             Assert.Contains(configItemValue, exception.Message);
             Assert.Contains(nameof(OperationMode.Continuous), exception.Message);
             Assert.Contains(nameof(OperationMode.Scheduled), exception.Message);
+        }
+
+        [Fact]
+        public void BatchManifestSettings_InTheShippedFile_AreOffAndThirtyDays()
+        {
+            var adapterConfiguration = BuildConfiguration();
+
+            Assert.False(adapterConfiguration.EnableBatchManifest);
+            Assert.Equal(30, adapterConfiguration.ManifestMaxAgeDays);
+        }
+
+        [Fact]
+        public void BatchManifestSettings_Missing_TakeTheirDefaults()
+        {
+            // A configuration file from a release before the setting existed has no CloudAnalyticsPublisher section; it must
+            // keep starting, with publishing off.
+            var adapterConfiguration = BuildConfiguration(new Dictionary<string, string>
+            {
+                { ArgNameEnableBatchManifest, null },
+                { ArgNameManifestMaxAgeDays, null },
+            });
+
+            Assert.False(adapterConfiguration.EnableBatchManifest);
+            Assert.Equal(30, adapterConfiguration.ManifestMaxAgeDays);
+        }
+
+        [Theory]
+        [InlineData("true", true)]
+        [InlineData("True", true)]
+        [InlineData("false", false)]
+        public void EnableBatchManifest_IsRead(string configItemValue, bool expected)
+        {
+            Assert.Equal(expected, BuildConfiguration(Override(ArgNameEnableBatchManifest, configItemValue)).EnableBatchManifest);
+        }
+
+        [Theory]
+        [InlineData("1", 1)]
+        [InlineData("7", 7)]
+        [InlineData("365", 365)]
+        [InlineData("0", 30)]
+        [InlineData("366", 30)]
+        [InlineData("-5", 30)]
+        public void ManifestMaxAgeDays_OutsideOneToThreeHundredSixtyFive_TakesTheDefault(string configItemValue, int expected)
+        {
+            Assert.Equal(expected, BuildConfiguration(Override(ArgNameManifestMaxAgeDays, configItemValue)).ManifestMaxAgeDays);
+        }
+
+        [Theory]
+        [InlineData(ArgNameEnableBatchManifest)]
+        [InlineData(ArgNameManifestMaxAgeDays)]
+        public void BatchManifestSettings_PresentButEmpty_AreRefused(string keyString)
+        {
+            var exception = Assert.Throws<Exception>(() => BuildConfiguration(Override(keyString, "")));
+
+            Assert.Contains(keyString, exception.Message);
+        }
+
+        [Theory]
+        [InlineData("30", 30)]
+        [InlineData("3600", 3600)]
+        [InlineData("10800", 10800)]
+        public void TimeoutSecondsForMyGeotabTasks_FromThirtyToTenThousandEightHundred_IsAcceptedUnchanged(string configItemValue, int expected)
+        {
+            Assert.Equal(expected, BuildConfiguration(Override(ArgNameTimeoutSecondsForMyGeotabTasks, configItemValue)).TimeoutSecondsForMyGeotabTasks);
+        }
+
+        [Theory]
+        // The MyGeotab API helper refuses a call timeout below 30 seconds: a lower value used to pass start-up and then fail
+        // every MyGeotab call.
+        [InlineData("29", 30)]
+        [InlineData("10", 30)]
+        [InlineData("10801", 10800)]
+        [InlineData("14400", 10800)]
+        public void TimeoutSecondsForMyGeotabTasks_OutsideThirtyToTenThousandEightHundred_IsSetToTheNearestBoundWithAWarning(string configItemValue, int expected)
+        {
+            using var capture = new LogLineCapture(typeof(ConfigurationHelper));
+
+            var adapterConfiguration = BuildConfiguration(Override(ArgNameTimeoutSecondsForMyGeotabTasks, configItemValue));
+
+            Assert.Equal(expected, adapterConfiguration.TimeoutSecondsForMyGeotabTasks);
+            Assert.Contains(capture.Lines, line => line.StartsWith("WARN|")
+                && line.Contains($"The value of '{configItemValue}' provided for the '{ArgNameTimeoutSecondsForMyGeotabTasks}' configuration item")
+                && line.Contains($"will be set to '{expected}', the nearest allowed value."));
+        }
+
+        [Fact]
+        public void TimeoutSecondsForMyGeotabTasksFloor_IsTheMyGeotabAPIHelpersMinimum()
+        {
+            // The floor exists so that every value the configuration accepts is one the helper accepts. The configuration
+            // project keeps its own copy of the helper's minimum, so a change to the helper's must fail here.
+            var minimum = MyGeotabAPIAdapter.MyGeotabAPI.MyGeotabAPIHelper.MinTimeoutSeconds;
+
+            Assert.Equal(minimum, BuildConfiguration(Override(ArgNameTimeoutSecondsForMyGeotabTasks, minimum.ToString())).TimeoutSecondsForMyGeotabTasks);
+            Assert.Equal(minimum, BuildConfiguration(Override(ArgNameTimeoutSecondsForMyGeotabTasks, (minimum - 1).ToString())).TimeoutSecondsForMyGeotabTasks);
+        }
+
+        [Theory]
+        // Guards the shared minimum of 10 against being raised along with the MyGeotab setting's.
+        [InlineData("10", 10)]
+        [InlineData("10800", 10800)]
+        public void TimeoutSecondsForDatabaseTasks_FromTenToTenThousandEightHundred_IsAcceptedUnchanged(string configItemValue, int expected)
+        {
+            Assert.Equal(expected, BuildConfiguration(Override(ArgNameTimeoutSecondsForDatabaseTasks, configItemValue)).TimeoutSecondsForDatabaseTasks);
+        }
+
+        [Theory]
+        [InlineData("9")]
+        [InlineData("10801")]
+        public void TimeoutSecondsForDatabaseTasks_OutsideTenToTenThousandEightHundred_StillTakesTheDefault(string configItemValue)
+        {
+            Assert.Equal(30, BuildConfiguration(Override(ArgNameTimeoutSecondsForDatabaseTasks, configItemValue)).TimeoutSecondsForDatabaseTasks);
         }
     }
 }

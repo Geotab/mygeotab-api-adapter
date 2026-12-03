@@ -9,6 +9,8 @@ The scripts are standalone and on-demand: they are not part of database creation
 
 The sections below give a quick-start for each engine, an FAQ, and a troubleshooting reference that lists **every** error, warning, refusal and skip message the utility can produce, with its meaning and the action to take.
 
+**If you run the [Cloud Analytics Publisher](../../MyGeotabAPIAdapter.CloudAnalyticsPublisher/README.md),** install the copy of the utility from version 5.3.0.0 or later. Where the publisher's schema (`gcap`) is installed, it refuses to retire partitions that could hold rows the publisher hasn't published yet (see the [FAQ](#faq) entry *What if the Cloud Analytics Publisher is installed?*). An older copy knows nothing of the publisher.
+
 ## What happens to your data
 
 The single most important thing to understand: **retirement never copies, exports or deletes your data — it re-labels it.** On both engines the core operation is metadata-only:
@@ -29,7 +31,7 @@ If a run is interrupted at any point, nothing is lost: data is always either in 
 
 The happy path retires all periods older than a cutoff, archives the staged data, and reclaims the disk space. Example cutoff: `'2025-07-01'` retires every whole partition period that lies entirely before July 2025.
 
-1. **Install the procedures** (one-time; repeat only when a newer script version ships). Open `MSSQL_PartitionRetirementUtility.sql`, adjust the `USE [geotabadapterdb]` statement if your database has a different name, and run it as a member of `db_owner`. Installation only creates the three procedures.
+1. **Install the procedures** (one-time; repeat only when a newer script version ships, and after upgrading the adapter database). Open `MSSQL_PartitionRetirementUtility.sql`, adjust the `USE [geotabadapterdb]` statement if your database has a different name, and run it as a member of `db_owner`. Installation only creates the three procedures.
 2. **Preview — any time, read-only.** Safe to run while the adapter is up:
 
 ```sql
@@ -49,7 +51,7 @@ EXEC [dbo].[spAdapterPartitionRetirement_SwitchOut] @OlderThan = '2025-07-01';
 EXEC [dbo].[spAdapterPartitionRetirement_SwitchOut] @OlderThan = '2025-07-01', @Execute = 1;
 ```
 
-   Execution refuses while any other session is connected to the database (see the FAQ on permissions if it reports that `VIEW SERVER STATE` is not held). When it completes, every retired period's rows sit in `<Table>_retired_<period>` staging tables — no data has been deleted.
+   Execution refuses while any other session is connected to the database (see the FAQ on permissions if it reports that `VIEW SERVER STATE` is not held). **With the Cloud Analytics Publisher installed**, it also refuses while the publisher still needs rows in the periods it would switch out; the Preview and the dry run show such holds beforehand, and the FAQ on the publisher says what to do. When it completes, every retired period's rows sit in `<Table>_retired_<period>` staging tables — no data has been deleted.
 5. **Restart the adapter if you wish, and archive at your leisure.** The staging tables are ordinary tables the adapter never touches, so the adapter can run normally while you export or back them up (step 1 of "What happens to your data" above). Skip archiving entirely if the data is not needed.
 6. **Stop the adapter again and clean up.** Dry-run first if you want to see the plan (`@Execute = 0`), then:
 
@@ -65,7 +67,7 @@ EXEC [dbo].[spAdapterPartitionRetirement_Cleanup] @OlderThan = '2025-07-01',
 
 Example cutoff: `'2025-07-01'` detaches every partition whose entire range lies before July 2025.
 
-1. **Install the function** (one-time; repeat only when a newer script version ships). Connect to the adapter database (default `geotabadapterdb`) and run `PG_PartitionRetirementUtility.sql` as the adapter table owner (default `geotabadapter_client`) or a superuser.
+1. **Install the function** (one-time; repeat only when a newer script version ships, and after upgrading the adapter database). Connect to the adapter database (default `geotabadapterdb`) and run `PG_PartitionRetirementUtility.sql` as the adapter table owner (default `geotabadapter_client`) or a superuser. From version 5.3.0.0 the function takes a third argument, and the script drops an earlier two-argument copy; calls with one or two arguments work as before.
 2. **Dry-run — any time, read-only.** Safe to run while the adapter is up:
 
 ```sql
@@ -79,7 +81,7 @@ SELECT * FROM public."fnAdapterPartitionRetirement"('2025-07-01');
 SELECT * FROM public."fnAdapterPartitionRetirement"('2025-07-01', true);
 ```
 
-   Execution refuses while any other session is connected (`DETACH PARTITION` briefly needs an `ACCESS EXCLUSIVE` lock on each parent). Each detached partition becomes a standalone table keeping its name, data and indexes; foreign keys it carried onto live adapter tables are removed so an archived table can never block future retirement. No data is deleted.
+   Execution refuses while any other session is connected (`DETACH PARTITION` briefly needs an `ACCESS EXCLUSIVE` lock on each parent). **With the Cloud Analytics Publisher installed**, it also refuses while the publisher still needs rows in the partitions it would detach; the dry run shows such holds beforehand (`2 (publisher holds)` rows), and the FAQ on the publisher says what to do. Each detached partition becomes a standalone table keeping its name, data and indexes; foreign keys it carried onto live adapter tables are removed so an archived table can never block future retirement. Nine of the partitioned tables (ExceptionEvents2, for example) also have a keys table, `keys_<TableName>`, recording each row's `id` and partition key for the adapter's merges; the detached rows' entries are deleted from it in the same transaction. No data is deleted: those entries are bookkeeping copies, and the rows themselves stay in the detached tables.
 4. **Restart the adapter, then archive at your leisure.** The detached tables are ordinary tables the adapter never touches. Export them if the data must be kept — `pg_dump --table`, `COPY ... TO`, or copy to an archive database.
 5. **Drop the detached tables to reclaim disk space** — the function never drops them for you:
 
@@ -96,13 +98,15 @@ DROP TABLE public."StatusData2_202501";  -- repeat per detached table
 
 **Can the utility delete or lose my data?**
 
-The only statement in the entire utility that deletes data is the staging-table `DROP` inside the SQL Server `Cleanup` procedure, and it is double-gated: it refuses without `@ConfirmDataArchivedOrNotNeeded = 1`, and it independently refuses any staging table that still holds even one row dated on or after `@OlderThan`, whatever the table's name suggests. On PostgreSQL the utility contains no destructive statement at all — dropping detached tables is a manual step it only ever prints instructions for. Everything else is metadata movement: rows are always either in the live table or in a retired/staging table in the same database. Only whole periods strictly older than the cutoff are ever touched; both engines refuse a cutoff in the future, so current and future partitions can never be affected.
+The only statement in the entire utility that deletes data is the staging-table `DROP` inside the SQL Server `Cleanup` procedure, and it is double-gated: it refuses without `@ConfirmDataArchivedOrNotNeeded = 1`, and it independently refuses any staging table that still holds even one row dated on or after `@OlderThan`, whatever the table's name suggests. On PostgreSQL the only rows the utility deletes are the detached rows' entries in the keys tables (`keys_<TableName>`, which hold just each row's `id` and partition key for the adapter's merges, and which the detached rows no longer belong to) — dropping detached tables is a manual step it only ever prints instructions for. Those deletions take time in proportion to the rows retired; everything else is metadata movement. Rows are always either in the live table or in a retired/staging table in the same database. Only whole periods strictly older than the cutoff are ever touched; both engines refuse a cutoff in the future, so current and future partitions can never be affected.
 
 **What permissions do I need?**
 
 *SQL Server:* run the procedures as a member of `db_owner`. Removing files and filegroups (the last step of `Cleanup`) additionally requires `ALTER` permission on the database. The connected-session safety check requires `VIEW SERVER STATE` — note this is a **server-level** permission that `db_owner` does **not** include. Without it, execution refuses; either have `VIEW SERVER STATE` granted to your login, or — after yourself ensuring the adapter is stopped and nothing else is connected — pass `@AcknowledgeSessionCheckUnavailable = 1` to accept responsibility for that check.
 
-*PostgreSQL:* run the function as the owner of the adapter tables (default `geotabadapter_client`) or as a superuser. The install script grants `EXECUTE` to `geotabadapter_client` and revokes it from `PUBLIC`.
+*PostgreSQL:* run the function as the owner of the adapter tables (default `geotabadapter_client`) or as a superuser. The install script grants `EXECUTE` to `geotabadapter_client` and revokes it from `PUBLIC`. The version 5.3.0.0 script drops the earlier two-argument copy of the function, so if you had granted `EXECUTE` on it to another role, grant it again on `public."fnAdapterPartitionRetirement"(timestamp without time zone, boolean, boolean)`.
+
+With the Cloud Analytics Publisher installed, the login that runs the utility must also be able to read the publisher's `RetirementHold` view; the adapter's table owner can. If the view can't be read, an executing run refuses (see the troubleshooting tables).
 
 **Do I have to stop the adapter? When exactly?**
 
@@ -116,14 +120,28 @@ Nothing needs manual repair — re-run the same procedure with the same `@OlderT
 
 *PostgreSQL:* all detaches of one call commit or roll back together with that call's transaction, and a partition skipped for a foreign-key violation rolls back only its own detach. Detached partitions no longer appear as partitions, so simply repeating an interrupted call completes the remaining work.
 
+**Can I attach a detached PostgreSQL table back?**
+
+Yes, with `ALTER TABLE ... ATTACH PARTITION`, while the adapter is stopped. For the nine tables with a keys table (see [the schema reference](../SCHEMA_REFERENCE.md#keys_-postgresql-only)), first remove any record the attached table holds that the live table now holds under another partition key, then give the attached rows their keys back before the adapter runs again; README Section 3.6, step 3, has both statements. Without them, the adapter's merge can keep both the old and the new version of a record whose partition key changes.
+
+**What if the Cloud Analytics Publisher is installed?**
+
+Rows retired before the [Cloud Analytics Publisher](../../MyGeotabAPIAdapter.CloudAnalyticsPublisher/README.md) has published them would never reach its destination. So, where the publisher's schema (`gcap`) is installed, the utility first reads the publisher's retirement holds (the view `gcap.RetirementHold`: one row per table and reason, with the date from which the publisher still needs that table's rows), and an executing run **refuses, before changing anything, to retire a period that could hold rows the publisher still needs**. The refusal names each table held, the date it is held from, the reason, and the latest cutoff that would pass. A hold from `0001-01-01 00:00:00` means that every row of that table is still needed. The publisher README's [Partition Retirement](../../MyGeotabAPIAdapter.CloudAnalyticsPublisher/README.md#partition-retirement) explains each reason. Then either:
+
+1. **Let the publisher catch up.** Keep the adapter stopped (as retirement needs anyway), start the publisher, wait until its backlog is empty and the hold has moved, stop it, and run the utility again.
+2. **Retire up to the reported cutoff** instead.
+3. **Accept the loss explicitly:** on SQL Server pass `@AcknowledgeUnpublishedRows = 1` to `spAdapterPartitionRetirement_SwitchOut`; on PostgreSQL pass `true` as the third argument of `fnAdapterPartitionRetirement` (`"AcknowledgeUnpublishedRows"`). The run proceeds with a warning, and the rows the publisher hasn't published from those periods are never published.
+
+`Preview` and every dry run report the same holds without refusing. An executing run also refuses if `gcap` is installed but its holds can't be read, unless the override is passed. Without `gcap`, the utility behaves exactly as if the publisher didn't exist; an installation that no longer publishes can uninstall the publisher's schema, after which nothing is held.
+
 **Why was a table or partition skipped or refused?**
 
 Every skip and refusal is deliberate and reported with its reason — the run never leaves a table half-done. The troubleshooting tables below list every message; in brief, the categories are:
 
-- *SQL Server refusals (whole run, nothing modified):* cutoff missing or in the future; database not partitioned by the adapter layout; partition function backing more than one scheme; tables enabled for CDC, change tracking or replication; a staging table whose column shape no longer matches its live table; a staging table that contains rows while the live partition also does; an object definition too long to fit a recovery marker; another session connected.
+- *SQL Server refusals (whole run, nothing modified):* cutoff missing or in the future; the Cloud Analytics Publisher still needing rows in the periods, or its holds unreadable; database not partitioned by the adapter layout; partition function backing more than one scheme; tables enabled for CDC, change tracking or replication; a staging table whose column shape no longer matches its live table; a staging table that contains rows while the live partition also does; an object definition too long to fit a recovery marker; another session connected.
 - *SQL Server per-table skips (rest of the run proceeds):* computed columns; no clustered index (heap); rows that would stay live referencing rows that would be switched out (the referenced table is skipped so foreign-key recreation cannot fail; skips can cascade along foreign-key chains).
 - *SQL Server Cleanup skips:* a boundary is not merged while any table still holds rows in that partition; a staging table is never dropped while it holds rows dated on or after `@OlderThan`.
-- *PostgreSQL:* partitioned tables that do not carry the adapter's partition-management signature are never touched; each table's `DEFAULT` partition is never retirable; a detach that would violate a foreign key is skipped and reported with the database error.
+- *PostgreSQL:* an executing call refuses while the Cloud Analytics Publisher still needs rows in the partitions, or its holds can't be read; partitioned tables that do not carry the adapter's partition-management signature are never touched; each table's `DEFAULT` partition is never retirable; a detach that would violate a foreign key is skipped and reported with the database error.
 
 **Will the utility keep working as the adapter schema evolves (new tables, new columns)?**
 
@@ -136,7 +154,7 @@ The safety net for the unexpected: if a future schema introduced a shape the uti
 The switches and detaches themselves are metadata-only — effectively instant regardless of row count. What scales with data size:
 
 - *SQL Server:* recreating the dropped non-aligned indexes and constraints (scales with each live table's remaining size) and `WITH CHECK` revalidation of recreated foreign keys (scales with the referencing table's size). These dominate the maintenance window on large tables. The procedure already minimizes this cost: each object is dropped once, all of the table's periods are switched, and each object is recreated once — so retiring six months in one run costs roughly the same index work as retiring one. `Cleanup`'s boundary merges are metadata-only because they only run against verified-empty partitions; the file-removal step may run `DBCC SHRINKFILE ... EMPTYFILE`, which is usually quick on an empty file.
-- *PostgreSQL:* each detach completes in milliseconds (it briefly needs an `ACCESS EXCLUSIVE` lock on the parent). The remaining costs are yours: archiving time, `DROP TABLE`, and the closing `ANALYZE`.
+- *PostgreSQL:* each detach completes in milliseconds (it briefly needs an `ACCESS EXCLUSIVE` lock on the parent); for the nine tables with a keys table, deleting the detached rows' keys adds time in proportion to the rows retired. The remaining costs are yours: archiving time, `DROP TABLE`, and the closing `ANALYZE`.
 
 **Do I have to archive the retired data?**
 
@@ -181,7 +199,7 @@ All detaches of one call run in a single transaction, and each detached partitio
 
 **Does retirement interfere with the adapter's automated partition management?**
 
-No. `spManagePartitions` (and its PostgreSQL counterpart) stores only the initial partition configuration in `DBPartitionInfo2` and creates *future* partitions as time advances — it never revisits historical boundaries, so removing them is invisible to it. The utility never modifies `DBPartitionInfo2`, and the next automated maintenance run proceeds normally after retirement.
+No. `spManagePartitions` (and its PostgreSQL counterpart) stores only the initial partition configuration in `DBPartitionInfo2` and creates *future* partitions as time advances — it never revisits historical boundaries, so removing them is invisible to it. The utility never modifies `DBPartitionInfo2`, and the next automated maintenance run proceeds normally after retirement. (On PostgreSQL this holds from adapter database version 5.3.0.0. Before it, the PostgreSQL function started from `MinDateTimeUTC` at every run, so it created the partitions of retired periods again at the next start. From 5.3.0.0 it starts at each table's newest partition, as the SQL Server procedure always has, and a late row for a retired period stays in the `DEFAULT` partition.)
 
 ## Troubleshooting — SQL Server
 
@@ -210,6 +228,8 @@ Every error, warning, refusal and skip message the three procedures can produce,
 
 | Message (leading text) | Meaning | Action |
 |---|---|---|
+| `ERROR: The Cloud Analytics Publisher still needs rows in periods this run would switch out:` | The publisher's schema (`gcap`) is installed, and one of its holds reaches a period this run would switch out: rows it hasn't published yet could be retired. The message names each table held, the date it is held from and the reason (a hold from `0001-01-01 00:00:00` means every row of that table is still needed), and the latest cutoff that would pass, or that no cutoff that retires anything would pass, when a hold reaches the rows before the first boundary. | Let the publisher catch up and run again, retire up to the cutoff named, or re-run with `@AcknowledgeUnpublishedRows = 1` to switch the periods out anyway (see the FAQ on the publisher). |
+| `ERROR: The Cloud Analytics Publisher's schema (gcap) is installed, but its retirement holds could not be read` | `gcap` exists, but reading `gcap.RetirementHold` failed (the error is quoted), so the run can't tell what the publisher still needs. | Repair the publisher's schema, or uninstall it where nothing is published any more, or re-run with `@AcknowledgeUnpublishedRows = 1`. |
 | `ERROR: Staging table(s) <names> already contain rows while the corresponding live partition also contains rows.` | An impossible-from-this-utility state: a completed `SWITCH` always empties its source, so something else put rows in the staging table (or refilled the partition). | Investigate manually before any further action — do not drop either table until the origin of the rows is understood. |
 | `ERROR: Table(s) <names> are enabled for CDC, change tracking or replication, which prevents partition switching.` | These features make `SWITCH` (or the index drops it needs) fail or misbehave, so the run refuses up front. Preview reports the same tables in advance. | Disable the feature(s) for the affected tables and re-run, or retire those tables via the manual procedure in README Section 3.6. |
 | `ERROR: Existing empty staging table(s) <names> no longer match their live table's column shape` | An interrupted earlier run left empty staging tables, and the live table's schema has changed since (for example an adapter upgrade added a column) — reusing them would fail the `SWITCH`. | Drop the stale empty staging table(s) named in the message and re-run. |
@@ -231,6 +251,10 @@ Every error, warning, refusal and skip message the three procedures can produce,
 | `Nothing to switch out: no partitioned table holds rows in a period entirely older than @OlderThan` | No live rows exist in any whole period before the cutoff — or every candidate table was skipped (skip messages precede this). | Verify the cutoff against Preview's "Retirable periods" report; resolve any skip reasons listed above it. If periods show as already switched out, proceed to Cleanup. |
 | `Switch-out complete. The staged rows remain in the database in the [<Table>_retired_<period>] tables listed above.` | Success. No data was deleted. | Archive the staging tables if the data must be kept, then run Cleanup with `@ConfirmDataArchivedOrNotNeeded = 1`. |
 | `DRY RUN complete - no changes were made.` | The run only printed the statements `@Execute = 1` would perform. | Review the statements; re-run with `@Execute = 1` when satisfied. |
+| `Publisher holds: the Cloud Analytics Publisher holds no partitions.` / `Publisher holds: none of the Cloud Analytics Publisher's <n> hold(s) reaches a period this run would switch out.` | The publisher's schema is installed, and nothing it still needs is in the periods of this run. | None. |
+| `-- PUBLISHER HOLD on [<table>]: the Cloud Analytics Publisher still needs rows from <date> (<reason>)` | One line per hold that reaches a period of this run, before the refusal or the warning below. | See the refusal above. |
+| `NOTE: Execution would REFUSE: the Cloud Analytics Publisher still needs rows in the periods above.` / `NOTE: Execution would REFUSE: the Cloud Analytics Publisher's retirement holds could not be read` | Dry-run forms of the two publisher refusals above. | As for the refusals. |
+| `WARNING: ... Switching the periods above out on @AcknowledgeUnpublishedRows = 1` / `WARNING: The Cloud Analytics Publisher's retirement holds could not be read (...). Switching the partitions out on @AcknowledgeUnpublishedRows = 1` | You passed the override: the periods are switched out whatever the publisher still needs (the dry-run form says execution would do so). The rows it hasn't published from them are never published. | None, if that was your choice. |
 
 ### Cleanup — refusals and warnings
 
@@ -265,10 +289,11 @@ Preview is always read-only; each result set's `Report` column names what it sho
 | `UNRECOGNIZED '_retired_'-pattern tables (Cleanup will NOT touch these)` | A table name resembles the staging pattern but does not parse back to a live partitioned table plus a valid period suffix (for example, its base table was renamed or dropped, or the name was hand-crafted). Cleanup ignores such tables entirely. | If it is a leftover you own, verify its contents and handle it manually; the utility will never drop it. |
 | `PENDING recreations from an interrupted run (SwitchOut will restore these)` | Recovery markers exist — an executing SwitchOut was interrupted before recreating these objects. | Re-run SwitchOut with the same `@OlderThan`. |
 | `Tables with CDC / change tracking / replication (SwitchOut will refuse these)` | Advance warning of the corresponding SwitchOut refusal. | See that refusal's row above. |
+| `Publisher holds (SwitchOut execution refuses unless @AcknowledgeUnpublishedRows = 1)`, with `NOTE: SwitchOut execution at this @OlderThan would REFUSE unless @AcknowledgeUnpublishedRows = 1` | The Cloud Analytics Publisher's holds that reach a period of this cutoff, and the latest cutoff that would pass. `WARNING: The Cloud Analytics Publisher's retirement holds could not be read (...)` means its schema is installed but the holds couldn't be read. | See the publisher's SwitchOut refusals above, and the FAQ on the publisher. |
 
 ## Troubleshooting — PostgreSQL
 
-The function communicates three ways: hard errors abort the call (`RAISE EXCEPTION`); progress is narrated as notices (`RAISE NOTICE` lines such as `> Detached partition ...`, `>   Removed foreign key ...`, and the `EXECUTE MODE:` / `DRY RUN:` banner); and the authoritative outcome is the returned report — one row per action with `Step`, `Object`, `Action` and `Detail` columns. The notices mirror report rows, so the tables below cover the errors and every report `Action` value.
+The function communicates four ways: hard errors abort the call (`RAISE EXCEPTION`); one warning (`RAISE WARNING`), when the Cloud Analytics Publisher override is used, lets it continue; progress is narrated as notices (`RAISE NOTICE` lines such as `> Detached partition ...`, `>   Removed foreign key ...`, and the `EXECUTE MODE:` / `DRY RUN:` banner); and the authoritative outcome is the returned report — one row per action with `Step`, `Object`, `Action` and `Detail` columns. The notices mirror report rows, so the tables below cover the errors, the warning and every report `Action` value.
 
 ### Errors (the call aborts; the transaction rolls back)
 
@@ -277,20 +302,32 @@ The function communicates three ways: hard errors abort the call (`RAISE EXCEPTI
 | `ERROR: OlderThan is required.` | The cutoff parameter was omitted or NULL. | Supply the cutoff; the message shows an example call. |
 | `ERROR: OlderThan is in the future. Refusing:` | The cutoff would make current or future partitions retirable. | Pass a cutoff in the past — typically the start of your retention window. |
 | `ERROR: <n> other session(s) are connected to this database.` | An executing call refuses while anything else is connected — `DETACH PARTITION` briefly needs an `ACCESS EXCLUSIVE` lock on each parent. Nothing was changed. | Stop the adapter and close other connections (psql sessions, monitoring tools), then re-run. Dry runs are unaffected. |
+| `ERROR: The Cloud Analytics Publisher still needs rows in partitions this run would detach:` | The publisher's schema (`gcap`) is installed, and one of its holds reaches a partition this call would detach. The message names each table held, the date it is held from and the reason (a hold from `0001-01-01 00:00:00` means every row of that table is still needed), and the latest cutoff that would pass. Nothing was changed. | Let the publisher catch up and run again, retire up to the cutoff named, or pass `true` as the third argument (`"AcknowledgeUnpublishedRows"`) to detach the partitions anyway (see the FAQ on the publisher). |
+| `ERROR: The Cloud Analytics Publisher's schema (gcap) is installed, but its retirement holds could not be read` | `gcap` exists, but reading `gcap."RetirementHold"` failed (the error is quoted). Nothing was changed. | Run the function as the owner of the adapter tables, which may read the view; repair the publisher's schema if the view is missing or broken, or uninstall it where nothing is published any more; or pass `true` as the third argument. |
 | `ERROR: out of shared memory` (raised by PostgreSQL, usually with `HINT: You might need to increase "max_locks_per_transaction"`) | A very large batch exhausted the server's lock table — all of one call's detaches share a single transaction, and each detached relation holds locks until commit. The whole call rolled back; nothing is half-done. | Advance the cutoff in stages (for example one month at a time), or raise `max_locks_per_transaction`. See the FAQ. |
+
+### Warning (the call continues)
+
+| Warning (leading text) | Meaning | Action |
+|---|---|---|
+| `WARNING: Detaching partitions on the "AcknowledgeUnpublishedRows" override` | You passed the override and the publisher still needed rows in partitions this call detaches (or its holds couldn't be read). | None, if that was your choice: the rows it hasn't published from them are never published. |
 
 ### Report rows (`Action` column values)
 
 | Action value | Meaning | Action to take |
 |---|---|---|
+| `OK - nothing held` (Step `2 (publisher holds)`) | The Cloud Analytics Publisher's schema is installed, and none of its holds reaches a partition of this call. | None. |
+| `HELD - execution would refuse` (Step `2 (publisher holds)`), with `WOULD REFUSE - the publisher still needs rows` | One row per hold, that is per table and reason the publisher still needs rows for, giving the date, the reason and how many partitions of this call could hold them; then one row with the latest cutoff that would pass. An executing call refuses in this state. | See the publisher refusal above, and the FAQ on the publisher. |
+| `HELD - detaching on the override` / `HELD - execution would proceed on the override`, with `WARNING - detaching on the override` / `WARNING - execution would proceed on the override` | The same, with `"AcknowledgeUnpublishedRows"` passed: the partitions are (or would be) detached anyway. | None, if that was your choice. |
+| `WOULD REFUSE - holds unreadable` / `WARNING - holds unreadable, detaching on the override` / `WARNING - holds unreadable, execution would proceed on the override` | `gcap` is installed, but its holds couldn't be read; `Detail` quotes the error. | See the unreadable-holds error above. |
 | `OK - no other sessions connected` (Step 1) | The exclusivity precondition holds. | Keep the adapter stopped until retirement is complete. |
 | `<n> other session(s) connected` (Step 1) | Reported by a dry run: execution would refuse in this state. | Stop the adapter and close other connections before executing. |
-| `SKIPPED - not adapter-managed` | A partitioned table in `public` does not carry the adapter's partition-management signature (a `<Parent>_default` DEFAULT child plus `<Parent>_<period>` child naming), so the utility never touches it. Expected for tables belonging to other applications sharing the database. | None for foreign tables. If an *adapter* table appears here, its partition layout has been altered — investigate before retiring it manually. |
+| `SKIPPED - not adapter-managed` | A partitioned table in `public` does not carry the adapter's partition-management signature (a `<Parent>_default` DEFAULT child plus `<Parent>_<period>` child naming: `yyyyMM`, `yyyyMMdd` or, for weekly partitions, `IYYY-WIW`, such as `LogRecords2_2025-W03`), so the utility never touches it. Expected for tables belonging to other applications sharing the database. Copies of the utility before version 5.3.0.0 did not recognise weekly names, and skipped every table of a weekly-partitioned database. | None for foreign tables. If an *adapter* table appears here, its partition layout has been altered — investigate before retiring it manually. |
 | `NOT RETIRABLE - DEFAULT partition` | Rows older than the earliest partition boundary live in the table's `DEFAULT` partition, which can never be detached by time period. Reported so the rows stay visible. | Expected. If those rows must be retired, use the manual procedure in README Section 3.6. |
 | `SKIPPED - unrecognized partition bounds` | The child's `FOR VALUES` clause is not the `FROM (...) TO (...)` range shape the adapter creates. | The partition was not created by the adapter's partition management — investigate and handle it manually. |
 | `SKIPPED - partition bounds are not timestamps` | The bounds parsed, but not as timestamps. | Same as above. |
 | `DRY RUN - would detach` | A retirable candidate; `Detail` shows the exact statement, range, approximate rows and size. | Execute with `Execute => true` when satisfied. |
-| `DETACHED - now a standalone table` | Success: the partition is now an ordinary table keeping its name, data and indexes; foreign keys it carried onto live adapter tables were removed so an archived table can never block future retirement. | Archive if the data must be kept, then `DROP TABLE` to reclaim space (report steps 4–5). |
+| `DETACHED - now a standalone table` | Success: the partition is now an ordinary table keeping its name, data and indexes; foreign keys it carried onto live adapter tables were removed so an archived table can never block future retirement. For a table with a keys table, `Detail` ends with `<n> key(s) removed from keys_<Parent>`: the detached rows' entries were deleted from it. | Archive if the data must be kept, then `DROP TABLE` to reclaim space (report steps 4–5). |
 | `SKIPPED - foreign key violation` | Rows that would remain live (often in the referencing table's own `DEFAULT` partition) reference rows in this partition, so its detach was rolled back; the rest of the run continued. `Detail` includes the database error. | Usually just re-run in a later window with the same or a wider cutoff, once the referencing rows have been retired or removed; or use the manual procedure. |
 | `Nothing to retire - no partition lies entirely before <date>` (Summary) | No candidates at this cutoff. | Verify the cutoff against a dry run's report. |
 | `<n> partition(s) detached` (Summary) | Outcome of an executing call; a trailing `, <n> skipped (foreign key violations - see above)` counts skipped detaches. | If skips are reported, see the `SKIPPED - foreign key violation` rows above it. |

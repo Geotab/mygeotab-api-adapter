@@ -172,6 +172,14 @@ namespace MyGeotabAPIAdapter.Configuration
         // > AppSettings:Manipulators:DVIRLog
         const string ArgNameEnableDVIRLogManipulator = "AppSettings:Manipulators:DVIRLog:EnableDVIRLogManipulator";
         const string ArgNameDVIRLogManipulatorIntervalSeconds = "AppSettings:Manipulators:DVIRLog:DVIRLogManipulatorIntervalSeconds";
+        // > AppSettings:CloudAnalyticsPublisher
+        const string ArgNameEnableBatchManifest = "AppSettings:CloudAnalyticsPublisher:EnableBatchManifest";
+        const string ArgNameManifestMaxAgeDays = "AppSettings:CloudAnalyticsPublisher:ManifestMaxAgeDays";
+
+        // Cloud Analytics Publisher batch manifest limits:
+        const int MinManifestMaxAgeDays = 1;
+        const int MaxManifestMaxAgeDays = 365;
+        const int DefaultManifestMaxAgeDays = 30;
 
         // Arbitrary limits to prevent API abuse:
         // > Cache refresh
@@ -201,6 +209,10 @@ namespace MyGeotabAPIAdapter.Configuration
         const int DefaultTimeoutSeconds = 30;
         const int MinTimeoutSeconds = 10;
         const int MaxTimeoutSeconds = 10800;
+        // The MyGeotab API helper refuses a call timeout below 30 seconds, so a lower TimeoutSecondsForMyGeotabTasks would pass
+        // start-up and then fail every MyGeotab call. Must match MyGeotabAPIHelper.MinTimeoutSeconds, which this project does
+        // not reference.
+        const int MinTimeoutSecondsForMyGeotabTasks = 30;
 
         // Database maintenance limits:
         const int MinDatabaseMaintenanceIntervalMinutes = 10;
@@ -313,6 +325,9 @@ namespace MyGeotabAPIAdapter.Configuration
 
         /// <inheritdoc/>
         public bool EnableAuditLogFeed { get; private set; }
+
+        /// <inheritdoc/>
+        public bool EnableBatchManifest { get; private set; }
 
         /// <inheritdoc/>
         public bool EnableBinaryDataFeed { get; private set; }
@@ -501,6 +516,9 @@ namespace MyGeotabAPIAdapter.Configuration
         public int LogRecordFeedIntervalSeconds { get; private set; }
 
         /// <inheritdoc/>
+        public int ManifestMaxAgeDays { get; private set; }
+
+        /// <inheritdoc/>
         public string MinimumIntervalSamplingDiagnosticsList { get; private set; }
 
         /// <inheritdoc/>
@@ -681,7 +699,7 @@ namespace MyGeotabAPIAdapter.Configuration
 
             // AppSettings:GeneralSettings:
             TimeoutSecondsForDatabaseTasks = configurationHelper.GetConfigKeyValueInt(ArgNameTimeoutSecondsForDatabaseTasks, null, false, MinTimeoutSeconds, MaxTimeoutSeconds, DefaultTimeoutSeconds);
-            TimeoutSecondsForMyGeotabTasks = configurationHelper.GetConfigKeyValueInt(ArgNameTimeoutSecondsForMyGeotabTasks, null, false, MinTimeoutSeconds, MaxTimeoutSeconds, DefaultTimeoutSeconds);
+            TimeoutSecondsForMyGeotabTasks = configurationHelper.GetConfigKeyValueIntClampedToRange(ArgNameTimeoutSecondsForMyGeotabTasks, null, false, MinTimeoutSecondsForMyGeotabTasks, MaxTimeoutSeconds);
 
             // AppSettings:Caches:Controller:
             EnableControllerCache = configurationHelper.GetConfigKeyValueBoolean(ArgNameEnableControllerCache);
@@ -942,6 +960,10 @@ namespace MyGeotabAPIAdapter.Configuration
             // AppSettings:Manipulators:DVIRLog:
             EnableDVIRLogManipulator = configurationHelper.GetConfigKeyValueBoolean(ArgNameEnableDVIRLogManipulator);
             DVIRLogManipulatorIntervalSeconds = configurationHelper.GetConfigKeyValueInt(ArgNameDVIRLogManipulatorIntervalSeconds, null, false, MinFeedIntervalSeconds, MaxFeedIntervalSeconds, DefaultFeedIntervalSeconds);
+
+            // AppSettings:CloudAnalyticsPublisher: (optional; a configuration file without the section keeps the defaults)
+            EnableBatchManifest = configurationHelper.GetConfigKeyValueBooleanOrDefault(ArgNameEnableBatchManifest, false);
+            ManifestMaxAgeDays = configurationHelper.GetConfigKeyValueIntOrDefault(ArgNameManifestMaxAgeDays, DefaultManifestMaxAgeDays, "", false, MinManifestMaxAgeDays, MaxManifestMaxAgeDays);
         }
 
         /// <summary>

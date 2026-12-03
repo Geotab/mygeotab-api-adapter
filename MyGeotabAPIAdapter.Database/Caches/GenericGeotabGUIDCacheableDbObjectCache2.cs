@@ -6,7 +6,7 @@ using MyGeotabAPIAdapter.Helpers;
 using MyGeotabAPIAdapter.MyGeotabAPI;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -29,7 +29,7 @@ namespace MyGeotabAPIAdapter.Database.Caches
 
         // Polly-related items:
         const int MaxRetries = 10;
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         protected readonly ConcurrentDictionary<long, T1> dbObjectFromDbIdCache = new();
         readonly ConcurrentDictionary<Guid, long> dbIdFromGeotabGuidCache = new();
@@ -42,10 +42,11 @@ namespace MyGeotabAPIAdapter.Database.Caches
         readonly DateTime defaultDateTime = DateTime.ParseExact("1912/06/23", "yyyy/MM/dd", CultureInfo.InvariantCulture);
         readonly SemaphoreSlim initializationLock = new(1, 1);
         bool isInitialized;
-        bool isUpdating = false;
         DateTime lastUpdated;
+        readonly SemaphoreSlim updateLock = new(1, 1);
         readonly AsyncReaderWriterLock asyncReaderWriterLock = new(null);
 
+        readonly IAdapterStopTokens? adapterStopTokens;
         readonly IDateTimeHelper dateTimeHelper;
         readonly IGeotabIdConverter geotabIdConverter;
         readonly T2 context;
@@ -67,7 +68,7 @@ namespace MyGeotabAPIAdapter.Database.Caches
             get
             {
                 // The dbObjectFromDbIdCache may be empty if the source was not yet populated when the cache was initialized (e.g. based on combinations of appsettings.json values). If this is the case, we want to re-initialize to capture the first batch of data that may have subsequently come-in.
-                if (dbObjectFromDbIdCache.IsEmpty && isUpdating == false)
+                if (dbObjectFromDbIdCache.IsEmpty && IsUpdating == false)
                 {
                     isInitialized = false;
                 }
@@ -76,7 +77,7 @@ namespace MyGeotabAPIAdapter.Database.Caches
         }
 
         /// <inheritdoc/>
-        public bool IsUpdating { get => isUpdating; }
+        public bool IsUpdating { get => updateLock.CurrentCount == 0; }
 
         /// <inheritdoc/>
         public DateTime LastUpdated { get => lastUpdated; }
@@ -88,12 +89,13 @@ namespace MyGeotabAPIAdapter.Database.Caches
         }
 
         /// <summary>
-        /// Initializes a new instance of the <see cref="GenericGeotabGUIDCacheableDbObjectCache{T}"/> class.
+        /// Initializes a new instance of the <see cref="GenericGeotabGUIDCacheableDbObjectCache{T}"/> class. The optional <see cref="IAdapterStopTokens"/>, which dependency injection supplies where the adapter registers one, ends the retries of a cache update when the adapter stops (see <see cref="UpdateAsync(bool)"/>); without it, an update retries until it succeeds, as before.
         /// </summary>
-        public GenericGeotabGUIDCacheableDbObjectCache2(IDateTimeHelper dateTimeHelper, IGeotabIdConverter geotabIdConverter, T2 context)
+        public GenericGeotabGUIDCacheableDbObjectCache2(IDateTimeHelper dateTimeHelper, IGeotabIdConverter geotabIdConverter, T2 context, IAdapterStopTokens? adapterStopTokens = null)
         {
             lastUpdated = defaultDateTime;
             this.dateTimeHelper = dateTimeHelper;
+            this.adapterStopTokens = adapterStopTokens;
             this.geotabIdConverter = geotabIdConverter;
 
             this.context = context;
@@ -104,15 +106,20 @@ namespace MyGeotabAPIAdapter.Database.Caches
         }
 
         /// <summary>
-        /// *** UNIT TESTING CONSTRUCTOR *** This constructor is designed for unit testing only. It accepts an additional <see cref="IBaseRepository{T}"/> input, which may be a test class. Under normal operation, a <see cref="BaseRepository{T}"/> is created and used within this class when required. Under normal operation, the other constructor should be used in conjunction with Dependency Injection.
+        /// *** UNIT TESTING CONSTRUCTOR *** This constructor is designed for unit testing only. It accepts an additional <see cref="IBaseRepository{T}"/> input, which may be a test class. Under normal operation, a <see cref="BaseRepository{T}"/> is created and used within this class when required. Under normal operation, the other constructor should be used in conjunction with Dependency Injection. The optional <see cref="IAdapterStopTokens"/> is as for the other constructor.
         /// </summary>
-        public GenericGeotabGUIDCacheableDbObjectCache2(IDateTimeHelper dateTimeHelper, T2 context, IBaseRepository<T1> testDbEntityRepo)
+        public GenericGeotabGUIDCacheableDbObjectCache2(IDateTimeHelper dateTimeHelper, IGeotabIdConverter geotabIdConverter, T2 context, IBaseRepository<T1> testDbEntityRepo, IAdapterStopTokens? adapterStopTokens = null)
         {
             lastUpdated = defaultDateTime;
             this.dateTimeHelper = dateTimeHelper;
+            this.adapterStopTokens = adapterStopTokens;
+            this.geotabIdConverter = geotabIdConverter;
 
             this.context = context;
             logger.Debug($"{nameof(T2)} [Id: {context.Id}] associated with {CurrentClassName}.");
+
+            // Setup a database transaction retry policy.
+            asyncRetryPolicyForDatabaseTransactions = DatabaseResilienceHelper.CreateAsyncRetryPolicyForDatabaseTransactions<Exception>(logger);
 
             dbEntityRepo = testDbEntityRepo;
         }
@@ -298,67 +305,82 @@ namespace MyGeotabAPIAdapter.Database.Caches
             ValidateInitialized();
 
             // Abort if this UpdateAsync method is already in the process of being executed (e.g. called via one of the Get methods).
-            if (isUpdating)
+            if (!await updateLock.WaitAsync(0))
             {
                 return;
             }
 
-            isUpdating = true;
-
-            // Perform cache update using database entity repository.
-            IEnumerable<T1>? dbEntities = null;
-
-            // First query the database for any updated entities.
-            using (var cancellationTokenSource = new CancellationTokenSource())
+            // The lock is released even if the update fails, so that a failure doesn't stop the cache from being updated again.
+            try
             {
-                if (dbEntityRepo == null)
+                // Perform cache update using database entity repository.
+                IEnumerable<T1>? dbEntities = null;
+
+                // First query the database for any updated entities.
+                using (var cancellationTokenSource = new CancellationTokenSource())
                 {
-                    dbEntityRepo = new BaseRepository<T1>(context);
+                    if (dbEntityRepo == null)
+                    {
+                        dbEntityRepo = new BaseRepository<T1>(context);
+                    }
+
+                    // The adapter's stop ends the retries: the policy throws an OperationCanceledException out of its wait between attempts, or before the next attempt, which reaches the read that triggered this update. The query's own command is not cancelled. lastUpdated is not advanced, and updateLock is released below.
+                    await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
+                    {
+                        using (var uow = context.CreateUnitOfWork(database))
+                        {
+                            // Load every dbEntity changed since defaultDateTime on every update, not only those changed since lastUpdated. That leaves out only rows stamped with exactly defaultDateTime, such as any sentinel rows (see AdapterDbSentinelIdsForMYGKnownIds) as the schema scripts add them, until a merge marks them deleted with every other row missing from MyGeotab and re-stamps them. A query for only those changed since lastUpdated could miss rows. lastUpdated is taken from this host's clock after the read, while a row is stamped before its transaction commits, mostly by the adapter as it builds the row and for some writes by the database's clock; a row that commits after an update has read the table, or whose stamp comes from a clock behind this host's, can carry a stamp earlier than lastUpdated. It would also return nothing for an unchanged table, which doesn't advance lastUpdated, so every lookup after the update interval would query the database again.
+                            dbEntities = await dbEntityRepo.GetAllAsync(cancellationTokenSource, null, defaultDateTime);
+                        }
+                    }, new Context(), adapterStopTokens?.Stopping ?? CancellationToken.None);
                 }
 
-                await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                // If no entities were found (the table is empty, or holds only rows stamped with exactly defaultDateTime), don't continue. lastUpdated is left as it is, so such a table is queried again on the next lookup.
+                if (dbEntities == null || dbEntities.Any() == false)
                 {
-                    using (var uow = context.CreateUnitOfWork(database))
-                    {
-                        // Get any dbEntities that have been updated since the last time this GenericGeotabGUIDCacheableDbObjectCache was updated. If this is the first time this method has been called since application startup, all dbEntities will be loaded into the cache.
-                        dbEntities = await dbEntityRepo.GetAllAsync(cancellationTokenSource, null, lastUpdated);
-                    }
-                }, new Context());
-            }
+                    return;
+                }
 
-            // If no updated entities were found in the database, don't continue.
-            if (dbEntities == null || dbEntities.Any() == false)
-            {
-                isUpdating = false;
-                return;
-            }
-
-            // Updated entities were found in the database. Update the objectCache with them.
-            using (await asyncReaderWriterLock.WriteLockAsync())
-            {
-                foreach (var dbEntity in dbEntities)
+                // Update the caches with the entities found in the database.
+                using (await asyncReaderWriterLock.WriteLockAsync())
                 {
-                    // If the dbEntity is already in the dbObjectFromDbIdCache, remove it so that it can be replaced with the new one.
-                    if (dbObjectFromDbIdCache.ContainsKey(dbEntity.id))
+                    foreach (var dbEntity in dbEntities)
                     {
-                        if (!dbObjectFromDbIdCache.TryRemove(dbEntity.id, out T1 retrievedValue))
+                        // If the dbEntity is already in the dbObjectFromDbIdCache, remove it so that it can be replaced with the new one.
+                        if (dbObjectFromDbIdCache.ContainsKey(dbEntity.id))
                         {
-                            throw new Exception($"Unable to remove {typeof(T1).Name} with id \"{dbEntity.id}\" from dbObjectFromDbIdCache.");
+                            if (!dbObjectFromDbIdCache.TryRemove(dbEntity.id, out T1 retrievedValue))
+                            {
+                                throw new Exception($"Unable to remove {typeof(T1).Name} with id \"{dbEntity.id}\" from dbObjectFromDbIdCache.");
+                            }
                         }
-                    }
 
-                    // Add the dbEntity to the dbObjectFromDbIdCache.
-                    if (!dbObjectFromDbIdCache.TryAdd(dbEntity.id, dbEntity))
-                    {
-                        throw new Exception($"Unable to add {typeof(T1).Name} with id \"{dbEntity.id}\" to dbObjectFromDbIdCache.");
-                    }
+                        // Add the dbEntity to the dbObjectFromDbIdCache.
+                        if (!dbObjectFromDbIdCache.TryAdd(dbEntity.id, dbEntity))
+                        {
+                            throw new Exception($"Unable to add {typeof(T1).Name} with id \"{dbEntity.id}\" to dbObjectFromDbIdCache.");
+                        }
 
-                    // Add or update the dbIdFromGeotabGuidCache if the entity has an Id that can actually be converted to GUID.
-                    dbEntity.GeotabGUID = geotabIdConverter.TryToGuid(dbEntity.GeotabId);
-                    if (dbEntity.GeotabGUID != null)
-                    {
-                        _ = dbIdFromGeotabGuidCache.AddOrUpdate((Guid)dbEntity.GeotabGUID, dbEntity.id,
-                            (geotabGUID, existingEntityId) =>
+                        // Add or update the dbIdFromGeotabGuidCache if the entity has an Id that can actually be converted to GUID.
+                        dbEntity.GeotabGUID = geotabIdConverter.TryToGuid(dbEntity.GeotabId);
+                        if (dbEntity.GeotabGUID != null)
+                        {
+                            _ = dbIdFromGeotabGuidCache.AddOrUpdate((Guid)dbEntity.GeotabGUID, dbEntity.id,
+                                (geotabGUID, existingEntityId) =>
+                                {
+                                    // If this delegate is invoked, then the key already exists. This would be the case when a new KnownId is assigned to a Diagnostic. If this is the case, use the higher of the two Id values since the new one will have been added to the database table later than the original one and we'd logically want to have any new data (e.g. StatusData or FaultData) tied to the newer KnownId going forward.
+                                    if (dbEntity.id != existingEntityId)
+                                    {
+                                        return dbEntity.id;
+                                    }
+                                    // Nothing to do here, since the Id is the only updatable property.
+                                    return existingEntityId;
+                                });
+                        }
+
+                        // Add or update the dbIdFromGeotabGuidStringCache.
+                        _ = dbIdFromGeotabGuidStringCache.AddOrUpdate(dbEntity.GeotabGUIDString, dbEntity.id,
+                            (geotabGUIDString, existingEntityId) =>
                             {
                                 // If this delegate is invoked, then the key already exists. This would be the case when a new KnownId is assigned to a Diagnostic. If this is the case, use the higher of the two Id values since the new one will have been added to the database table later than the original one and we'd logically want to have any new data (e.g. StatusData or FaultData) tied to the newer KnownId going forward.
                                 if (dbEntity.id != existingEntityId)
@@ -368,61 +390,51 @@ namespace MyGeotabAPIAdapter.Database.Caches
                                 // Nothing to do here, since the Id is the only updatable property.
                                 return existingEntityId;
                             });
+
+                        // Add or update to geotabGuidStringFromGeotabIdCache.
+                        // Handle the case where the same GeotabId may have multiple GeotabGUIDString values
+                        // (e.g., when a diagnostic transitions between GUID and KnownId representations).
+                        _ = geotabGuidStringFromGeotabIdCache.AddOrUpdate(dbEntity.GeotabId, dbEntity.GeotabGUIDString,
+                            (geotabID, existingGeotabGUIDString) =>
+                            {
+                                // If this delegate is invoked, then the key already exists with a (potentially) different value.
+                                if (dbEntity.GeotabGUIDString != existingGeotabGUIDString)
+                                {
+                                    // Prefer a proper GUID over a KnownId string, as a proper GUID is the canonical identifier.
+                                    bool existingIsProperGuid = IsProperGuid(existingGeotabGUIDString);
+                                    bool newIsProperGuid = IsProperGuid(dbEntity.GeotabGUIDString);
+
+                                    if (newIsProperGuid && !existingIsProperGuid)
+                                    {
+                                        // New value is a proper GUID, existing is a KnownId string - use the new one.
+                                        logger.Debug($"Updating GeotabGUIDString for GeotabId \"{geotabID}\" from \"{existingGeotabGUIDString}\" to \"{dbEntity.GeotabGUIDString}\" (preferring proper GUID).");
+                                        return dbEntity.GeotabGUIDString;
+                                    }
+                                    else if (!newIsProperGuid && existingIsProperGuid)
+                                    {
+                                        // Existing is a proper GUID, new is a KnownId string - keep existing.
+                                        logger.Debug($"Keeping GeotabGUIDString \"{existingGeotabGUIDString}\" for GeotabId \"{geotabID}\" (ignoring KnownId \"{dbEntity.GeotabGUIDString}\").");
+                                        return existingGeotabGUIDString;
+                                    }
+                                    else
+                                    {
+                                        // Both are the same type - prefer the newer one (higher database id).
+                                        logger.Debug($"Multiple GeotabGUIDString values for GeotabId \"{geotabID}\": existing=\"{existingGeotabGUIDString}\", new=\"{dbEntity.GeotabGUIDString}\". Using newer value.");
+                                        return dbEntity.GeotabGUIDString;
+                                    }
+                                }
+                                // Same GeotabGUIDString - nothing to update.
+                                return existingGeotabGUIDString;
+                            });
                     }
-
-                    // Add or update the dbIdFromGeotabGuidStringCache.
-                    _ = dbIdFromGeotabGuidStringCache.AddOrUpdate(dbEntity.GeotabGUIDString, dbEntity.id,
-                        (geotabGUIDString, existingEntityId) =>
-                        {
-                            // If this delegate is invoked, then the key already exists. This would be the case when a new KnownId is assigned to a Diagnostic. If this is the case, use the higher of the two Id values since the new one will have been added to the database table later than the original one and we'd logically want to have any new data (e.g. StatusData or FaultData) tied to the newer KnownId going forward.
-                            if (dbEntity.id != existingEntityId)
-                            {
-                                return dbEntity.id;
-                            }
-                            // Nothing to do here, since the Id is the only updatable property.
-                            return existingEntityId;
-                        });
-
-                    // Add or update to geotabGuidStringFromGeotabIdCache.
-                    // Handle the case where the same GeotabId may have multiple GeotabGUIDString values
-                    // (e.g., when a diagnostic transitions between GUID and KnownId representations).
-                    _ = geotabGuidStringFromGeotabIdCache.AddOrUpdate(dbEntity.GeotabId, dbEntity.GeotabGUIDString,
-                        (geotabID, existingGeotabGUIDString) =>
-                        {
-                            // If this delegate is invoked, then the key already exists with a (potentially) different value.
-                            if (dbEntity.GeotabGUIDString != existingGeotabGUIDString)
-                            {
-                                // Prefer a proper GUID over a KnownId string, as a proper GUID is the canonical identifier.
-                                bool existingIsProperGuid = IsProperGuid(existingGeotabGUIDString);
-                                bool newIsProperGuid = IsProperGuid(dbEntity.GeotabGUIDString);
-
-                                if (newIsProperGuid && !existingIsProperGuid)
-                                {
-                                    // New value is a proper GUID, existing is a KnownId string - use the new one.
-                                    logger.Debug($"Updating GeotabGUIDString for GeotabId \"{geotabID}\" from \"{existingGeotabGUIDString}\" to \"{dbEntity.GeotabGUIDString}\" (preferring proper GUID).");
-                                    return dbEntity.GeotabGUIDString;
-                                }
-                                else if (!newIsProperGuid && existingIsProperGuid)
-                                {
-                                    // Existing is a proper GUID, new is a KnownId string - keep existing.
-                                    logger.Debug($"Keeping GeotabGUIDString \"{existingGeotabGUIDString}\" for GeotabId \"{geotabID}\" (ignoring KnownId \"{dbEntity.GeotabGUIDString}\").");
-                                    return existingGeotabGUIDString;
-                                }
-                                else
-                                {
-                                    // Both are the same type - prefer the newer one (higher database id).
-                                    logger.Debug($"Multiple GeotabGUIDString values for GeotabId \"{geotabID}\": existing=\"{existingGeotabGUIDString}\", new=\"{dbEntity.GeotabGUIDString}\". Using newer value.");
-                                    return dbEntity.GeotabGUIDString;
-                                }
-                            }
-                            // Same GeotabGUIDString - nothing to update.
-                            return existingGeotabGUIDString;
-                        });
                 }
-            }
 
-            lastUpdated = DateTime.UtcNow;
-            isUpdating = false;
+                lastUpdated = DateTime.UtcNow;
+            }
+            finally
+            {
+                updateLock.Release();
+            }
         }
 
         /// <summary>

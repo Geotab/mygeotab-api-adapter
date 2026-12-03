@@ -63,12 +63,12 @@ namespace MyGeotabAPIAdapter.Database
         public long? StagingId { get; set; }
 
         /// <summary>
-        /// The queue record the staging row came from, where it came from one. On a tripped termination guard this carries the number of terminations already applied within the rolling window, because a refusal refers to no single queue record.
+        /// The queue record the staging row came from, where it came from one. On the result that trips the termination guard this carries the number of terminations already applied within the rolling window, because a refusal refers to no single queue record. NULL on a refusal because the guard was already tripped.
         /// </summary>
         public long? QueueId { get; set; }
 
         /// <summary>
-        /// The ordering ordinal of the instruction the result refers to. On a tripped termination guard this carries the number of terminations the refused batch would have applied.
+        /// The ordering ordinal of the instruction the result refers to. On the result that trips the termination guard this carries the number of terminations the batch would have applied. NULL on a refusal because the guard was already tripped.
         /// </summary>
         public long? QueueOrdinal { get; set; }
 

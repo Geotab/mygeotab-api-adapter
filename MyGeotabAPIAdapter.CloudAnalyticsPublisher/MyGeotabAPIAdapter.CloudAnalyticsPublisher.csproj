@@ -1,0 +1,68 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyGeotabAPIAdapter.CloudAnalyticsPublisher</RootNamespace>
+    <Authors>Geotab Inc.</Authors>
+    <Product>MyGeotab API Adapter Cloud Analytics Publisher</Product>
+    <Description>A .NET Worker Service that reads the MyGeotab API Adapter's database and publishes its tables as Parquet files to Amazon S3, Azure Data Lake Storage Gen2 or a local folder, for Databricks Auto Loader and Snowflake Snowpipe to ingest. Modify as required to meet individual solution objectives.</Description>
+    <Copyright></Copyright>
+    <Version>5.3.0.0</Version>
+    <InformationalVersion>5.3.0.0</InformationalVersion>
+    <RuntimeIdentifiers>win-x64;linux-x64;osx-x64;osx-arm64</RuntimeIdentifiers>
+    <ErrorOnDuplicatePublishOutputFiles>false</ErrorOnDuplicatePublishOutputFiles>
+    <!-- A call to a banned API (BannedSymbols.txt) fails the build: every clock read and wait goes through TimeProvider. -->
+    <WarningsAsErrors>$(WarningsAsErrors);RS0030</WarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="AWSSDK.S3" Version="4.1.3.1" />
+    <!-- Lets the default credential chain use web identity (EKS) and assume-role profiles. -->
+    <PackageReference Include="AWSSDK.SecurityToken" Version="4.1.1.2" />
+    <PackageReference Include="Azure.Identity" Version="1.21.0" />
+    <!-- Referenced directly: the marker and every lookup go through the Blob endpoint. -->
+    <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
+    <PackageReference Include="Azure.Storage.Files.DataLake" Version="12.28.1" />
+    <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers" Version="5.6.0">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" />
+    <PackageReference Include="NLog.Extensions.Logging" Version="6.3.0" />
+    <PackageReference Include="ParquetSharp" Version="25.0.1.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AdditionalFiles Include="BannedSymbols.txt" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Update="appsettings.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <!-- Ships in every package: the licences of the third-party libraries in the package, the native ones inside
+         ParquetSharpNative included; the .NET runtime is Microsoft's, under its own licence. -->
+    <None Update="THIRD-PARTY-NOTICES.md">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The shared libraries only, never the adapter's executable. -->
+    <ProjectReference Include="..\MyGeotabAPIAdapter.Configuration\MyGeotabAPIAdapter.Configuration.csproj" />
+    <ProjectReference Include="..\MyGeotabAPIAdapter.Database\MyGeotabAPIAdapter.Database.csproj" />
+    <ProjectReference Include="..\MyGeotabAPIAdapter.Exceptions\MyGeotabAPIAdapter.Exceptions.csproj" />
+    <ProjectReference Include="..\MyGeotabAPIAdapter.Helpers\MyGeotabAPIAdapter.Helpers.csproj" />
+    <ProjectReference Include="..\MyGeotabAPIAdapter.Logging\MyGeotabAPIAdapter.Logging.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Allows the test project to exercise internal members such as the coordinator's TickAsync. -->
+    <InternalsVisibleTo Include="MyGeotabAPIAdapter.Tests" />
+  </ItemGroup>
+
+</Project>

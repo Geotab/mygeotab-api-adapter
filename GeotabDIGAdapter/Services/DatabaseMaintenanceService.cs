@@ -8,10 +8,9 @@ using MyGeotabAPIAdapter.Database.Models;
 using MyGeotabAPIAdapter.Exceptions;
 using MyGeotabAPIAdapter.Helpers;
 using MyGeotabAPIAdapter.Logging;
-using MyGeotabAPIAdapter.Services;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
@@ -106,11 +105,51 @@ namespace GeotabDIGAdapter.Services
         const int MaxInvalidRecordDeletionMinutes = 10;
 
         /// <summary>
-        /// How many times a maintenance statement is retried after a transient failure - a deadlock, or a failure to open
-        /// a connection; a connection lost part-way through a statement matches no retry rule - for partition management,
+        /// The most partitions one call of the PostgreSQL partition function, spManageDigPartitions, creates. It matches
+        /// the function's own default for its MaxPartitionsToCreate argument, and is passed explicitly all the same, so that
+        /// the call names the three-argument function and nothing else. See <see cref="ManagePartitionsAsync"/>.
+        /// </summary>
+        const int PG_MaxPartitionsToCreatePerCall = 180;
+
+        /// <summary>
+        /// The most calls of spManageDigPartitions one partition run makes on PostgreSQL: the function's guard of 2,000
+        /// periods per table, plus one. Each call creates at least one whole period - the function raises an error rather
+        /// than report that more remain when it created none - so only a function that is not working as expected could
+        /// keep a run calling longer; the run then fails rather than call it forever.
+        /// </summary>
+        const int PG_MaxPartitionFunctionCallsPerRun = 2001;
+
+        /// <summary>
+        /// The most partitions one call of the PostgreSQL retirement function, spRetireDigPartitions, retires, a DEFAULT
+        /// partition emptied counting as one. It matches the function's own default for its MaxPartitionsToRetire argument,
+        /// and is passed explicitly all the same. See <see cref="RetirePartitionsAsync"/>.
+        /// </summary>
+        const int PG_MaxPartitionsToRetirePerCall = 100;
+
+        /// <summary>
+        /// The most calls of spRetireDigPartitions one retention run makes on PostgreSQL. A call reports that more remain
+        /// only when it retired exactly <see cref="PG_MaxPartitionsToRetirePerCall"/> partitions, so this many calls would
+        /// be a million partitions, far beyond any real database; a run still told that more remain after them fails rather
+        /// than call the function forever.
+        /// </summary>
+        const int PG_MaxRetirementFunctionCallsPerRun = 10000;
+
+        /// <summary>
+        /// How long a retention run on PostgreSQL may keep starting new calls of spRetireDigPartitions: the same budget as
+        /// the invalid record sweep's. A first run against a long history can need many calls, all inside the maintenance
+        /// pause, and what one run does not reach is simply retired by the next, so once this has passed the run starts no
+        /// further call, says that more remain, and still succeeds. Partition creation has no such budget: the current
+        /// period's partition must exist before the other services resume.
+        /// </summary>
+        const int MaxPartitionRetirementMinutes = 10;
+
+        /// <summary>
+        /// How many times a maintenance statement is retried after a transient failure - a deadlock, a failure to open a
+        /// connection, or a connection lost part-way through a statement - for partition management,
         /// partition retirement, a batch of the invalid record sweep, a Level 1 or Level 2 statement, or a read of either
         /// maintenance view. A TIMEOUT is not retried at all, and on PostgreSQL that includes a statement stopped by a
-        /// lock_timeout or statement_timeout set for the adapter's login or database.
+        /// lock_timeout or statement_timeout set for the adapter's login or database. (Not retried, a timeout in Level 1 still
+        /// fails only its table: see below.)
         /// <para>
         /// The transaction retry policy used everywhere else here retries a timeout almost without limit, and each
         /// repository call beneath it ten more times with a longer command timeout on each attempt. That is right for a
@@ -119,7 +158,7 @@ namespace GeotabDIGAdapter.Services
         /// run while the other services are paused - so the retries would hold telemetry still for hours. So each maintenance statement
         /// is instead given ONE attempt at the longest command timeout any attempt could have,
         /// <see cref="DatabaseResilienceHelper.MaxTimeoutSeconds"/> - the single-attempt <see cref="BaseRepository{T}"/>
-        /// each of those sites constructs - and a timeout ends its run.
+        /// each of those sites constructs - and a timeout ends its run, except in Level 1: see below.
         /// </para>
         /// <para>
         /// Partition management and retirement run with the other services paused too, so the same reasoning applies to
@@ -129,8 +168,68 @@ namespace GeotabDIGAdapter.Services
         /// is checked between batches. A run that exhausts its retries is
         /// recorded as failed and attempted again after the service's interval.
         /// </para>
+        /// <para>
+        /// In Level 2, a failure of one index's statement no longer ends the run (see
+        /// <see cref="RunLevel2OperationsCoreAsync"/>): once these retries are exhausted, a statement the database refused - a
+        /// deadlock that keeps recurring among them - is logged and counted, and the run goes on to the next operation; so
+        /// does a failed drop of a leftover INVALID index. A lock timeout passes over the rest of its table for the run, and a
+        /// second lock timeout in the same run ends it. What still ends a Level 2 run is what
+        /// <see cref="DatabaseResilienceHelper.ClassifyMaintenanceStatementFailure(Exception)"/> calls run-ending: a stop, a
+        /// connection lost or not opened, a database-wide error, a timeout other than a lock timeout, and an exception that
+        /// isn't the database's.
+        /// </para>
+        /// <para>
+        /// Level 1 is handled the same way, one table at a time (see <see cref="RunLevel1TableStatementCoreAsync"/>): a
+        /// statement the database refused for one table is logged and counted, and the run goes on to the next table; a lock
+        /// timeout fails its table, and a second lock timeout in the same run ends it. Unlike Level 2, a statement that times
+        /// out - a statement_timeout or transaction_timeout set for the adapter's login or database, a cancel of the
+        /// statement, or the command timeout - fails only its table too, until the statements that timed out in the run have
+        /// taken <see cref="Level1TimeoutBudget"/> between them
+        /// (<see cref="DatabaseResilienceHelper.ClassifyLevel1TableStatementFailure(Exception)"/>). Everything else that ends a
+        /// Level 2 run ends a Level 1 run. Everywhere else - partition management and retirement, the sweep - any failure that
+        /// outlasts these retries still ends the run.
+        /// </para>
         /// </summary>
         const int MaxMaintenanceStatementRetries = 3;
+
+        /// <summary>
+        /// The most time that the statements which time out in one Level 1 run may take between them: two hours, twice
+        /// <see cref="DatabaseResilienceHelper.MaxTimeoutSeconds"/>. A timeout that brings their total to this or more ends
+        /// the run, which is then recorded as failed; until then, each timeout fails only its table (see
+        /// <see cref="RunLevel1TableStatementCoreAsync"/>). What counts is the time the timed-out statement's call took, retries
+        /// included (a deadlock, a lost connection or a failure to open a connection before the attempt that timed out): the
+        /// time lost on that table.
+        /// <para>
+        /// A limit on time rather than a count, so that it fits both kinds of timeout. At the adapter's own command timeout
+        /// of an hour, normally the first timeout fails its table and the second ends the run, as with lock timeouts (retries
+        /// before a timeout count too, so the end can come sooner): a database where every statement blocks costs about
+        /// two hours, not an hour for every table. At a statement_timeout of a minute set for the adapter's login,
+        /// shorter than several large tables' maintenance, about 120 tables can time out before the run ends, so the tables
+        /// after them are still maintained; ending the run at the second timeout would leave them unmaintained on every run.
+        /// </para>
+        /// <para>
+        /// Level 1 runs outside the maintenance pause, and partition maintenance is not at risk: the partitions are created
+        /// to the end of the next month. What a long Level 1 run costs is that the rest of the iteration waits for it, and
+        /// that the timed-out work is repeated: a run that the limit didn't end is recorded as successful, so the next is due
+        /// the configured interval after its start.
+        /// </para>
+        /// </summary>
+        static readonly TimeSpan Level1TimeoutBudget = TimeSpan.FromSeconds(2 * DatabaseResilienceHelper.MaxTimeoutSeconds);
+
+        /// <summary>
+        /// The clock that times each Level 1 statement, to count the time that statements which time out take against
+        /// <see cref="Level1TimeoutBudget"/>: its timestamps are monotonic, so a change of the system clock can't move them.
+        /// Only tests change it.
+        /// </summary>
+        internal TimeProvider Level1TimeProvider { get; set; } = TimeProvider.System;
+
+        /// <summary>
+        /// The command timeout, in seconds, of the one attempt each maintenance statement run through
+        /// <see cref="ExecuteMaintenanceStatementAsync"/> gets - Level 1's and Level 2's statements, and the drops of leftover
+        /// indexes: <see cref="DatabaseResilienceHelper.MaxTimeoutSeconds"/>. Only tests change it, to get a real command
+        /// timeout in seconds rather than an hour.
+        /// </summary>
+        internal int MaintenanceStatementCommandTimeoutSeconds { get; set; } = DatabaseResilienceHelper.MaxTimeoutSeconds;
 
         /// <summary>
         /// The PostgreSQL role that the schema scripts grant EXECUTE on pgstattuple to, and so the one named in the
@@ -139,10 +238,11 @@ namespace GeotabDIGAdapter.Services
         const string PostgreSQLClientRoleName = "geotabdigadapter_client";
 
         // Polly-related items:
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
-        readonly AsyncRetryPolicy asyncRetryPolicyForMaintenanceStatements;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForMaintenanceStatements;
 
         readonly IDIGAdapterConfiguration adapterConfiguration;
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment;
         readonly IBackgroundServiceAwaiter<DatabaseMaintenanceService> awaiter;
         readonly IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames;
@@ -175,6 +275,7 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         public DatabaseMaintenanceService(
             IDIGAdapterConfiguration adapterConfiguration,
+            IAdapterStopTokens adapterStopTokens,
             IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment,
             IBackgroundServiceAwaiter<DatabaseMaintenanceService> awaiter,
             IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames,
@@ -186,6 +287,7 @@ namespace GeotabDIGAdapter.Services
             IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext)
         {
             this.adapterConfiguration = adapterConfiguration;
+            this.adapterStopTokens = adapterStopTokens;
             this.adapterEnvironment = adapterEnvironment;
             this.awaiter = awaiter;
             this.digAdapterDatabaseObjectNames = digAdapterDatabaseObjectNames;
@@ -208,21 +310,25 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // The adapter's shared stop signal ends this service's waits and retries as soon as the adapter begins to stop,
+            // whichever service the host stops first (see IAdapterStopTokens). Everything below uses the linked token.
+            using var stopTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, adapterStopTokens.Stopping);
+            var stopToken = stopTokenSource.Token;
             // The service wakes at the shortest interval it has to honour, and each task then runs only once its
             // own interval has elapsed - see DigMaintenancePolicy.GetServiceTickMinutes.
             var configuredDelayTimeSpan = TimeSpan.FromMinutes(DigMaintenancePolicy.GetServiceTickMinutes(adapterConfiguration));
             var retryDelayTimeSpan = TimeSpan.FromMinutes(RetryDelayMinutesAfterAbandonedIteration);
             logger.Info($"{nameof(DatabaseMaintenanceService)} will check for due maintenance every {configuredDelayTimeSpan.TotalMinutes} minute(s). Partition management, retention and the table-depth report run every {adapterConfiguration.DatabaseMaintenanceServiceIntervalMinutes} minute(s); Level 1 database maintenance {DescribeLevelSchedule(adapterConfiguration.EnableLevel1DigMaintenance, adapterConfiguration.Level1DigMaintenanceIntervalMinutes)}; Level 2 database maintenance {DescribeLevelSchedule(adapterConfiguration.EnableLevel2DigMaintenance, adapterConfiguration.Level2DigMaintenanceIntervalMinutes)}.");
 
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stopToken.IsCancellationRequested)
             {
-                await PrepareForExecutionAsync(stoppingToken);
+                await PrepareForExecutionAsync(stopToken);
 
                 var delayTimeSpan = configuredDelayTimeSpan;
 
                 try
                 {
-                    var iterationCompleted = await ExecuteIterationBusinessLogicAsync(stoppingToken);
+                    var iterationCompleted = await ExecuteIterationBusinessLogicAsync(stopToken);
 
                     // Retry sooner than the configured interval when nothing was done, so that a database
                     // waiting on partitions is not left waiting for a full interval.
@@ -245,7 +351,7 @@ namespace GeotabDIGAdapter.Services
                     HandleGenericException(ex);
                 }
 
-                await awaiter.WaitForConfiguredIntervalAsync(delayTimeSpan, DelayIntervalType.Wait, stoppingToken);
+                await awaiter.WaitForConfiguredIntervalAsync(delayTimeSpan, DelayIntervalType.Wait, stopToken);
             }
         }
 
@@ -346,9 +452,13 @@ namespace GeotabDIGAdapter.Services
                     // Recorded only now, once the other services have resumed, as the MyGeotab API Adapter records its
                     // own maintenance. Writing a row goes through the transaction retry policy, which waits out almost
                     // anything, so a row written inside the pause held telemetry still for as long as whatever blocked
-                    // the insert - an operator's open transaction on the log table, say - rather than for the hour at
-                    // most that bounds each maintenance statement. A failed run is rethrown only once it has been
-                    // recorded, so a failed partition run still ends this iteration, exactly as it did before.
+                    // the insert - an operator's open transaction on the log table, say - rather than for as long as the
+                    // maintenance statements take. Each of those is bounded by the hour-long command timeout, but on
+                    // PostgreSQL partition creation and retirement are each a series of statements, one call of the
+                    // function per batch, so the pause can last up to that many calls times the timeout; retirement
+                    // starts no new call once MaxPartitionRetirementMinutes have passed, creation has no such limit. A
+                    // failed run is rethrown only once it has been recorded, so a failed partition run still ends this
+                    // iteration, exactly as it did before.
                     await RecordMaintenanceRunsAsync(runsUnderPause, cancellationTokenSource);
                     runsUnderPause.FirstOrDefault(run => run.Failure != null)?.Failure?.Throw();
 
@@ -375,7 +485,7 @@ namespace GeotabDIGAdapter.Services
             // The OServiceTracking record for this service needs to be updated to show that the service is
             // operating. The overload WITHOUT metrics is used deliberately: the metrics overload assigns the
             // batch size rather than accumulating it, and this service processes no batches.
-            await UpdateServiceTrackingRecordAsync();
+            await UpdateServiceTrackingRecordAsync(stoppingToken);
 
             iterationStopwatch.Stop();
             logger.Debug($"Database maintenance iteration completed in {iterationStopwatch.ElapsedMilliseconds}ms.");
@@ -439,7 +549,7 @@ namespace GeotabDIGAdapter.Services
         /// worse than no observability at all.
         /// </para>
         /// </summary>
-        async Task ReportTableDepthsAsync(CancellationTokenSource cancellationTokenSource)
+        internal async Task ReportTableDepthsAsync(CancellationTokenSource cancellationTokenSource)
         {
             try
             {
@@ -646,7 +756,7 @@ namespace GeotabDIGAdapter.Services
         }
 
         /// <summary>
-        /// Counts the records in every queue, fail and invalid record table, in a single round trip.
+        /// Counts the records in every queue, fail and invalid record table, one table per statement.
         /// <para>
         /// The counts are exact. PostgreSQL's catalog estimate would be far cheaper, but it is only as current
         /// as the last time the table was analyzed - and a queue that fills up between two analyses is precisely
@@ -654,24 +764,53 @@ namespace GeotabDIGAdapter.Services
         /// by default, and both engines answer COUNT from the narrowest index rather than from the table.
         /// </para>
         /// <para>
-        /// Both queries are attempted once, with the configured database timeout, through the maintenance-statement
-        /// policy. Under the transaction policy a count that could not finish in time - a very large table, or one
-        /// another session had locked - was retried with a growing timeout, and indefinitely past an hour, and this
-        /// report runs before everything else the service does, partition creation included. Now it fails once, the
-        /// failure is logged, and the rest of the iteration goes ahead.
+        /// Each table is counted in a statement of its own, outside any transaction, never all of them in one. On
+        /// PostgreSQL a read through a partitioned table locks every one of its partitions, and each partition's
+        /// indexes, until the transaction ends - about three entries per partition in a lock table that every database
+        /// on the server shares and that is sized when the server starts (max_locks_per_transaction times the number of
+        /// connection, worker and prepared-transaction slots: 7,808 entries with the default settings). Counted in one
+        /// statement, the thirteen partitioned fail tables held all their partitions at once: on the daily interval
+        /// with the default retention, about 5,300 entries every time the report ran, and with retention off, more than
+        /// the whole table once about two hundred days of partitions existed - and then the report failed with "out of
+        /// shared memory", as could any other session on the server at that moment. Counted one at a time, the report
+        /// holds one table's partitions at most, and releases them before it counts the next. The counts are therefore
+        /// taken one after another rather than at one instant; a record that moves from a queue to its fail table while
+        /// the report runs may be counted in both or in neither, which a daily depth report can afford.
+        /// </para>
+        /// <para>
+        /// Each statement goes through the maintenance-statement policy, which retries only a transient failure such as a
+        /// lost connection, and the first that fails ends the report. The report as a whole keeps the time limit it had as
+        /// one statement: the configured database timeout, capped at an hour as every single attempt is. Each attempt is
+        /// given what is left of it, and once none is left no further attempt starts and the report ends, so that
+        /// counting one table after another cannot hold up the rest of the iteration for many timeouts in a row. An
+        /// attempt under way can still overrun the limit by the second or two the driver takes to cancel it. Under the
+        /// transaction policy a count that could not finish in time - a very large table, or one another session had
+        /// locked - was retried with a growing timeout, and indefinitely past an hour, and this report runs before
+        /// everything else the service does, partition creation included. Now it fails once, the failure is logged,
+        /// and the rest of the iteration goes ahead.
         /// </para>
         /// </summary>
         async Task<IEnumerable<DigTableDepth>> GetTableDepthsAsync(CancellationTokenSource cancellationTokenSource)
         {
             var countableTables = (await GetCountableTablesAsync(cancellationTokenSource)).ToList();
-            if (countableTables.Count == 0)
+            var depths = new List<DigTableDepth>(countableTables.Count);
+            var timeLimitSeconds = Math.Min(adapterContext.TimeoutSecondsForDatabaseTasks, DatabaseResilienceHelper.MaxTimeoutSeconds);
+            var countingStopwatch = Stopwatch.StartNew();
+
+            // Thrown outside any database call, so the maintenance-statement policy, which does not retry a timeout,
+            // passes it straight to the report, which logs it like any other failure.
+            void ThrowIfTimeLimitSpent()
             {
-                return Enumerable.Empty<DigTableDepth>();
+                if (countingStopwatch.Elapsed.TotalSeconds >= timeLimitSeconds)
+                {
+                    throw new TimeoutException($"The table depths were not all counted within {timeLimitSeconds} second(s), the configured '{nameof(adapterContext.TimeoutSecondsForDatabaseTasks)}' (at most {DatabaseResilienceHelper.MaxTimeoutSeconds}). {depths.Count} of {countableTables.Count} table(s) had been counted.");
+                }
             }
 
-            var perTableSelects = new List<string>();
             foreach (var countableTable in countableTables)
             {
+                ThrowIfTimeLimitSpent();
+
                 // Every name here comes from the catalog, and is validated all the same: it is interpolated into
                 // a statement rather than passed as a parameter, which a table name cannot be.
                 if (stringHelper.IsValidIdentifierForDatabaseObject(countableTable.TableName) == false)
@@ -679,29 +818,32 @@ namespace GeotabDIGAdapter.Services
                     throw new Exception($"The table name '{countableTable.TableName}' is not a valid identifier for a database object.");
                 }
 
-                perTableSelects.Add(adapterContext.ProviderType switch
+                var sql = adapterContext.ProviderType switch
                 {
                     ConnectionInfo.DataAccessProviderType.PostgreSQL =>
-                        $"SELECT '{countableTable.TableName}' AS name, COUNT(*) AS depth FROM \"{ManagedSchemaName}\".\"{countableTable.TableName}\"",
+                        $"SELECT '{countableTable.TableName}' AS \"TableName\", COUNT(*) AS \"Depth\" FROM \"{ManagedSchemaName}\".\"{countableTable.TableName}\";",
                     // COUNT_BIG, not COUNT: COUNT returns an int and raises an arithmetic overflow error rather
                     // than a number once a table passes 2,147,483,647 records - which is a size these tables can
                     // reach, and the exact size at which a depth report matters most.
                     ConnectionInfo.DataAccessProviderType.SQLServer =>
-                        $"SELECT '{countableTable.TableName}' AS name, COUNT_BIG(*) AS depth FROM [{ManagedSchemaName}].[{countableTable.TableName}]",
+                        $"SELECT '{countableTable.TableName}' AS [TableName], COUNT_BIG(*) AS [Depth] FROM [{ManagedSchemaName}].[{countableTable.TableName}];",
                     _ => throw new NotSupportedException($"The provider type '{adapterContext.ProviderType}' is not supported.")
-                });
+                };
+
+                // A standalone connection with no transaction of its own, so the statement commits - and releases
+                // its locks - as soon as it ends. Its timeout is what is left of the report's time limit, worked out
+                // on each attempt, so that a retried attempt is not given time already spent, nor started once none is left.
+                var tableDepths = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
+                {
+                    ThrowIfTimeLimitSpent();
+                    var remainingSeconds = Math.Max(1, (int)Math.Ceiling(timeLimitSeconds - countingStopwatch.Elapsed.TotalSeconds));
+                    var repo = new BaseRepository<DigTableDepth>(adapterContext, remainingSeconds);
+                    return await repo.QueryAsync(sql, null, cancellationTokenSource, true, adapterContext);
+                }, new Context(), cancellationTokenSource.Token);
+                depths.AddRange(tableDepths);
             }
 
-            var columnAliases = adapterContext.ProviderType == ConnectionInfo.DataAccessProviderType.PostgreSQL
-                ? "name AS \"TableName\", depth AS \"Depth\""
-                : "name AS [TableName], depth AS [Depth]";
-            var sql = $"SELECT {columnAliases} FROM ({string.Join(" UNION ALL ", perTableSelects)}) perTable;";
-
-            return await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async pollyContext =>
-            {
-                var repo = new BaseRepository<DigTableDepth>(adapterContext, adapterContext.TimeoutSecondsForDatabaseTasks);
-                return await repo.QueryAsync(sql, null, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            return depths;
         }
 
         /// <summary>
@@ -738,11 +880,11 @@ namespace GeotabDIGAdapter.Services
                 _ => throw new NotSupportedException($"The provider type '{adapterContext.ProviderType}' is not supported.")
             };
 
-            return await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
             {
                 var repo = new BaseRepository<DigCountableTable>(adapterContext, adapterContext.TimeoutSecondsForDatabaseTasks);
                 return await repo.QueryAsync(sql, null, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
         }
 
         /// <summary>
@@ -805,12 +947,12 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         async Task<DbGdaDigPartitionInfo?> GetRecordedPartitionInfoAsync(CancellationTokenSource cancellationTokenSource)
         {
-            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 var repo = new BaseRepository<DbGdaDigPartitionInfo>(adapterContext);
                 var records = await repo.GetAllAsync(cancellationTokenSource, useStandaloneDbConnection: true, uowContext: adapterContext);
                 return records.OrderBy(record => record.id).FirstOrDefault();
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
         }
 
         /// <summary>
@@ -859,11 +1001,11 @@ namespace GeotabDIGAdapter.Services
 
             logger.Debug($"Scanning {partitionedTables.Count} partitioned table(s) for the oldest record. This happens only before partitions are first created.");
 
-            var results = await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            var results = await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 var repo = new BaseRepository<DigOldestRecordResult>(adapterContext);
                 return await repo.QueryAsync(sql, null, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
 
             return results.FirstOrDefault()?.OldestRecordCreationTimeUtc;
         }
@@ -918,92 +1060,283 @@ namespace GeotabDIGAdapter.Services
                 _ => throw new NotSupportedException($"The provider type '{adapterContext.ProviderType}' is not supported.")
             };
 
-            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 var repo = new BaseRepository<DigPartitionedTable>(adapterContext);
                 return await repo.QueryAsync(sql, null, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
         }
 
         /// <summary>
         /// Executes the partition management procedure, creating whatever period partitions are missing.
+        /// <para>
+        /// On PostgreSQL the function creates the partitions in batches. One call creates at most
+        /// <see cref="PG_MaxPartitionsToCreatePerCall"/> partitions, in whole periods, and reports whether more remain;
+        /// this calls it again until none do. Each call is a statement of its own on a standalone connection, and so its own
+        /// transaction, which releases its locks when it ends. A transaction keeps every lock it takes until it ends, and
+        /// creating a partition takes several entries in PostgreSQL's shared lock table, which every database on the
+        /// server shares and whose size is fixed when the server starts: creating every partition in one transaction - a
+        /// daily database's first run against months of failure history, say - could need more entries than the server
+        /// has, and fail with "out of shared memory" on every run. Each call goes through the maintenance statement retry
+        /// policy and the single-attempt repository, as the one statement did before, and a failure fails the run; the
+        /// partitions earlier calls created stay, and the next run resumes from them. A retried call is safe even if the
+        /// attempt before it committed, for the same reason. No further call is started once the service is stopping, and
+        /// the run fails, rather than call the function forever, if it is still told that more remain after
+        /// <see cref="PG_MaxPartitionFunctionCallsPerRun"/> calls. On SQL Server the run is one statement, as before.
+        /// </para>
         /// </summary>
-        async Task ManagePartitionsAsync(DateTime minDateTimeUtc, CancellationTokenSource cancellationTokenSource)
+        /// <returns>The number of calls made: always one on SQL Server.</returns>
+        internal async Task<int> ManagePartitionsAsync(DateTime minDateTimeUtc, CancellationTokenSource cancellationTokenSource)
         {
             var procedureName = digAdapterDatabaseObjectNames.SpManageDigPartitionsName;
-            var sql = adapterContext.ProviderType switch
-            {
-                ConnectionInfo.DataAccessProviderType.PostgreSQL =>
-                    $@"SELECT {SqlMapperExtensions.FormatTableNameForSql(procedureName, "npgsqlconnection")}(@MinDateTimeUtc::timestamp without time zone, @PartitionInterval::text);",
-                ConnectionInfo.DataAccessProviderType.SQLServer =>
-                    $"EXEC {SqlMapperExtensions.FormatTableNameForSql(procedureName, "sqlconnection")} @MinDateTimeUtc = @MinDateTimeUtc, @PartitionInterval = @PartitionInterval;",
-                _ => throw new NotSupportedException($"The provider type '{adapterContext.ProviderType}' is not supported.")
-            };
-
-            var parameters = new[]
-            {
-                new
-                {
-                    MinDateTimeUtc = AsTimestampWithoutTimeZone(minDateTimeUtc),
-                    PartitionInterval = adapterConfiguration.PartitionInterval
-                }
-            };
+            var sql = BuildManagePartitionsSql(adapterContext.ProviderType, procedureName);
+            var parameters = BuildManagePartitionsParameters(adapterContext.ProviderType, minDateTimeUtc, adapterConfiguration.PartitionInterval);
 
             logger.Info($"Starting partition maintenance. [MinDateTimeUtc: {minDateTimeUtc:yyyy-MM-dd}; PartitionInterval: {adapterConfiguration.PartitionInterval}]");
 
             var startTimeUtc = DateTime.UtcNow;
-            await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async pollyContext =>
+            var calls = 1;
+            if (adapterContext.ProviderType == ConnectionInfo.DataAccessProviderType.PostgreSQL)
             {
-                var repo = new BaseRepository<DbGdaDigPartitionInfo>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
-                await repo.ExecuteAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+                (calls, _) = await CallUntilNoneRemainAsync(async callNumber =>
+                {
+                    var functionResults = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
+                    {
+                        var repo = new BaseRepository<DbPartitionFunctionResult>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
+                        return await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
+                    }, new Context(), cancellationTokenSource.Token);
+                    return functionResults.Single().MorePartitionsRemain;
+                }, PG_MaxPartitionFunctionCallsPerRun, null,
+                callNumber => logger.Info($"Partition maintenance: call {callNumber} of {procedureName} created a batch of partitions, and more remain. Calling it again."),
+                procedureName, cancellationTokenSource.Token);
+            }
+            else
+            {
+                await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
+                {
+                    var repo = new BaseRepository<DbGdaDigPartitionInfo>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
+                    await repo.ExecuteAsync(sql, (object[])parameters, cancellationTokenSource, true, adapterContext);
+                }, new Context(), cancellationTokenSource.Token);
+            }
 
             logger.Info($"Partition maintenance completed successfully. Duration: {DateTime.UtcNow - startTimeUtc}");
+            return calls;
+        }
+
+        /// <summary>
+        /// The statement <see cref="ManagePartitionsAsync"/> runs. On PostgreSQL it gives the three arguments, so that it
+        /// names the three-argument function and nothing else, and names its boolean result "MorePartitionsRemain", the
+        /// property <see cref="DbPartitionFunctionResult"/> reads it into.
+        /// </summary>
+        internal static string BuildManagePartitionsSql(ConnectionInfo.DataAccessProviderType providerType, string procedureName)
+        {
+            return providerType switch
+            {
+                ConnectionInfo.DataAccessProviderType.PostgreSQL =>
+                    $@"SELECT {SqlMapperExtensions.FormatTableNameForSql(procedureName, "npgsqlconnection")}(@MinDateTimeUtc::timestamp without time zone, @PartitionInterval::text, @MaxPartitionsToCreate::integer) AS ""MorePartitionsRemain"";",
+                ConnectionInfo.DataAccessProviderType.SQLServer =>
+                    $"EXEC {SqlMapperExtensions.FormatTableNameForSql(procedureName, "sqlconnection")} @MinDateTimeUtc = @MinDateTimeUtc, @PartitionInterval = @PartitionInterval;",
+                _ => throw new NotSupportedException($"The provider type '{providerType}' is not supported.")
+            };
+        }
+
+        /// <summary>
+        /// The parameters <see cref="ManagePartitionsAsync"/> passes. On PostgreSQL, ONE parameter object for a query: a
+        /// query refuses a sequence of parameter objects, which an execute runs its statement once for each element of. On
+        /// SQL Server, the one-element sequence the procedure has always been executed with.
+        /// </summary>
+        internal static object BuildManagePartitionsParameters(ConnectionInfo.DataAccessProviderType providerType, DateTime minDateTimeUtc, string partitionInterval)
+        {
+            if (providerType == ConnectionInfo.DataAccessProviderType.PostgreSQL)
+            {
+                return new
+                {
+                    MinDateTimeUtc = AsTimestampWithoutTimeZone(minDateTimeUtc),
+                    PartitionInterval = partitionInterval,
+                    MaxPartitionsToCreate = PG_MaxPartitionsToCreatePerCall
+                };
+            }
+
+            return new[]
+            {
+                new
+                {
+                    MinDateTimeUtc = AsTimestampWithoutTimeZone(minDateTimeUtc),
+                    PartitionInterval = partitionInterval
+                }
+            };
         }
 
         /// <summary>
         /// Executes the partition retirement procedure, removing the partitions whose whole period precedes the
         /// retention cutoff. THIS DELETES DATA - see the warning issued when the configuration is read.
+        /// <para>
+        /// On PostgreSQL the function retires in batches, for the reason given on <see cref="ManagePartitionsAsync"/>:
+        /// one call retires at most <see cref="PG_MaxPartitionsToRetirePerCall"/> partitions, oldest period first, and every
+        /// row of its report says whether it stopped there; this calls it again until a call did not. Each call is its own
+        /// transaction, through the maintenance statement retry policy, and its report is logged as soon as it returns, so
+        /// the log holds what each committed call removed even if a later call fails - in which case the run is recorded as
+        /// failed although its earlier calls have already retired partitions. No new call is started once the service is
+        /// stopping, or once <see cref="MaxPartitionRetirementMinutes"/> have passed: what is left is then retired by the
+        /// next run, and this run still succeeds. The run fails if it is still told that more remain after
+        /// <see cref="PG_MaxRetirementFunctionCallsPerRun"/> calls. On SQL Server the run is one statement, as before.
+        /// </para>
         /// </summary>
-        async Task RetirePartitionsAsync(CancellationTokenSource cancellationTokenSource)
+        /// <returns>The number of calls made: always one on SQL Server.</returns>
+        internal async Task<int> RetirePartitionsAsync(CancellationTokenSource cancellationTokenSource)
         {
             // Truncated to a whole day, because partition boundaries fall on day, week or month boundaries and a
             // mid-day cutoff could never make a difference to which of them are retirable.
             var olderThanUtc = DateTime.UtcNow.Date.AddDays(-adapterConfiguration.FailTableRetentionDays);
 
             var procedureName = digAdapterDatabaseObjectNames.SpRetireDigPartitionsName;
-            var sql = adapterContext.ProviderType switch
-            {
-                ConnectionInfo.DataAccessProviderType.PostgreSQL =>
-                    $@"SELECT * FROM {SqlMapperExtensions.FormatTableNameForSql(procedureName, "npgsqlconnection")}(@OlderThan::timestamp without time zone, @Execute::boolean);",
-                ConnectionInfo.DataAccessProviderType.SQLServer =>
-                    $"EXEC {SqlMapperExtensions.FormatTableNameForSql(procedureName, "sqlconnection")} @OlderThan = @OlderThan, @Execute = @Execute;",
-                _ => throw new NotSupportedException($"The provider type '{adapterContext.ProviderType}' is not supported.")
-            };
-
-            var parameters = new
-            {
-                OlderThan = AsTimestampWithoutTimeZone(olderThanUtc),
-                Execute = true
-            };
+            var sql = BuildRetirePartitionsSql(adapterContext.ProviderType, procedureName);
+            var parameters = BuildRetirePartitionsParameters(adapterContext.ProviderType, olderThanUtc);
 
             logger.Info($"Starting partition retirement. Failure records created before {olderThanUtc:yyyy-MM-dd} UTC will be removed: partitions whose whole period precedes that date are reclaimed, and on PostgreSQL the catch-all partition is emptied as well when every record in it also predates that date. [FailTableRetentionDays: {adapterConfiguration.FailTableRetentionDays}]");
 
             var startTimeUtc = DateTime.UtcNow;
-            var reportRows = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async pollyContext =>
-            {
-                var repo = new BaseRepository<DigPartitionRetirementResult>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
-                return await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
-            }, new Context());
 
-            // The procedure's report is the only record of what was removed, so it is logged in full rather
-            // than summarised. It also carries the rows the procedure declined to retire, and the reason.
-            foreach (var reportRow in reportRows)
+            // One call: its report logged as soon as it returns. The procedure's report is the only record of what was
+            // removed, so it is logged in full rather than summarised. It also carries the rows the procedure declined to
+            // retire, and the reason.
+            async Task<List<DigPartitionRetirementResult>> RetireOneBatchAsync()
             {
-                logger.Info($"> [{reportRow.Object}] {reportRow.Action}: {reportRow.Detail}");
+                var reportRows = (await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
+                {
+                    var repo = new BaseRepository<DigPartitionRetirementResult>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
+                    return await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
+                }, new Context(), cancellationTokenSource.Token)).ToList();
+
+                foreach (var reportRow in reportRows)
+                {
+                    logger.Info($"> [{reportRow.Object}] {reportRow.Action}: {reportRow.Detail}");
+                }
+                return reportRows;
+            }
+
+            var calls = 1;
+            if (adapterContext.ProviderType == ConnectionInfo.DataAccessProviderType.PostgreSQL)
+            {
+                var retirementStopwatch = Stopwatch.StartNew();
+                var newCallBudget = TimeSpan.FromMinutes(MaxPartitionRetirementMinutes);
+                var completedCalls = 0;
+                bool moreRemain;
+                try
+                {
+                    (calls, moreRemain) = await CallUntilNoneRemainAsync(async callNumber =>
+                    {
+                        var reportRows = await RetireOneBatchAsync();
+                        completedCalls = callNumber;
+                        return reportRows.Any(reportRow => reportRow.MorePartitionsRemain);
+                    }, PG_MaxRetirementFunctionCallsPerRun, () => retirementStopwatch.Elapsed < newCallBudget,
+                    callNumber => logger.Info($"Partition retirement: call {callNumber} of {procedureName} retired a full batch of partitions, so more may remain. Calling it again."),
+                    procedureName, cancellationTokenSource.Token);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && completedCalls > 0)
+                {
+                    logger.Warn($"Partition retirement failed after {completedCalls} call(s) of {procedureName} had completed. Each call is its own transaction, so the partitions those calls retired, listed above, have already been removed, although this run is recorded as failed. The rest will be retired by a later run.");
+                    throw;
+                }
+
+                if (moreRemain == true)
+                {
+                    logger.Warn($"Partition retirement started no further call of {procedureName} after {MaxPartitionRetirementMinutes} minutes ({calls} call(s)), and partitions older than the retention window may still remain. They will be retired in subsequent iterations. This is expected on the first run against a database that has accumulated a long failure history.");
+                }
+            }
+            else
+            {
+                await RetireOneBatchAsync();
             }
 
             logger.Info($"Partition retirement completed successfully. Duration: {DateTime.UtcNow - startTimeUtc}");
+            return calls;
+        }
+
+        /// <summary>
+        /// The statement <see cref="RetirePartitionsAsync"/> runs. On PostgreSQL it gives the three arguments, so that it
+        /// names the three-argument function and nothing else.
+        /// </summary>
+        internal static string BuildRetirePartitionsSql(ConnectionInfo.DataAccessProviderType providerType, string procedureName)
+        {
+            return providerType switch
+            {
+                ConnectionInfo.DataAccessProviderType.PostgreSQL =>
+                    $@"SELECT * FROM {SqlMapperExtensions.FormatTableNameForSql(procedureName, "npgsqlconnection")}(@OlderThan::timestamp without time zone, @Execute::boolean, @MaxPartitionsToRetire::integer);",
+                ConnectionInfo.DataAccessProviderType.SQLServer =>
+                    $"EXEC {SqlMapperExtensions.FormatTableNameForSql(procedureName, "sqlconnection")} @OlderThan = @OlderThan, @Execute = @Execute;",
+                _ => throw new NotSupportedException($"The provider type '{providerType}' is not supported.")
+            };
+        }
+
+        /// <summary>
+        /// The parameters <see cref="RetirePartitionsAsync"/> passes: ONE parameter object, for a query.
+        /// </summary>
+        internal static object BuildRetirePartitionsParameters(ConnectionInfo.DataAccessProviderType providerType, DateTime olderThanUtc)
+        {
+            if (providerType == ConnectionInfo.DataAccessProviderType.PostgreSQL)
+            {
+                return new
+                {
+                    OlderThan = AsTimestampWithoutTimeZone(olderThanUtc),
+                    Execute = true,
+                    MaxPartitionsToRetire = PG_MaxPartitionsToRetirePerCall
+                };
+            }
+
+            return new
+            {
+                OlderThan = AsTimestampWithoutTimeZone(olderThanUtc),
+                Execute = true
+            };
+        }
+
+        /// <summary>
+        /// Calls a batched partition function until it reports that nothing more remains: <paramref name="callAsync"/>
+        /// makes one call, given its number from 1, and returns whether more remain after it. Each call is meant to be its
+        /// own transaction, so what earlier calls did stays whatever happens to a later one.
+        /// <para>
+        /// After a call that reports more remain: the run fails if that was call <paramref name="maxCalls"/>, since only a
+        /// function that is not working as expected could need more; it stops if <paramref name="cancellationToken"/> has
+        /// been cancelled, starting no further call; it stops, reporting that more remain, if
+        /// <paramref name="mayStartAnotherCall"/> is given and returns <c>false</c>; and otherwise it calls
+        /// <paramref name="onMoreRemain"/> with the number of the call just made, and makes the next call. A call's
+        /// exception propagates, and no further call is made.
+        /// </para>
+        /// </summary>
+        /// <returns>How many calls were made, and whether more remained when the last of them returned: <c>true</c> only
+        /// when <paramref name="mayStartAnotherCall"/> stopped the run.</returns>
+        internal static async Task<(int Calls, bool MoreRemain)> CallUntilNoneRemainAsync(Func<int, Task<bool>> callAsync, int maxCalls, Func<bool>? mayStartAnotherCall, Action<int> onMoreRemain, string functionName, CancellationToken cancellationToken)
+        {
+            if (maxCalls < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxCalls), maxCalls, "At least one call must be allowed.");
+            }
+
+            var callNumber = 0;
+            while (true)
+            {
+                callNumber++;
+                if (await callAsync(callNumber) == false)
+                {
+                    return (callNumber, false);
+                }
+
+                if (callNumber >= maxCalls)
+                {
+                    throw new Exception($"{functionName} still reported that more remain after {callNumber} calls in one run. Each call that reports more remain has made progress, so the function is not working as expected; the run stops rather than call it again.");
+                }
+
+                // Start no further call once the adapter is stopping. What the calls so far did stays.
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (mayStartAnotherCall != null && mayStartAnotherCall() == false)
+                {
+                    return (callNumber, true);
+                }
+
+                onMoreRemain(callNumber);
+            }
         }
 
         /// <summary>
@@ -1074,11 +1407,11 @@ namespace GeotabDIGAdapter.Services
 
                 // Each batch is its own statement on its own connection, so the locks it takes are released
                 // before the next one starts. That is what lets this run alongside the other services.
-                var batchResults = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async pollyContext =>
+                var batchResults = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
                 {
                     var repo = new BaseRepository<DigInvalidRecordDeletionResult>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
                     return await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
-                }, new Context());
+                }, new Context(), cancellationTokenSource.Token);
 
                 var deletedRecordCount = batchResults.FirstOrDefault()?.DeletedRecordCount ?? 0;
                 totalDeletedRecordCount += deletedRecordCount;
@@ -1100,7 +1433,7 @@ namespace GeotabDIGAdapter.Services
 
             if (stoppedEarly == true)
             {
-                logger.Warn($"Invalid record retention stopped after {MaxInvalidRecordDeletionMinutes} minutes with {totalDeletedRecordCount} record(s) deleted, and records older than the retention window still remain. The remainder will be deleted on subsequent iterations. This is expected on the first run against a database that accumulated invalid records before retention was enabled.");
+                logger.Warn($"Invalid record retention stopped after {MaxInvalidRecordDeletionMinutes} minutes with {totalDeletedRecordCount} record(s) deleted, and records older than the retention window may still remain. The remainder will be deleted on subsequent iterations. This is expected on the first run against a database that accumulated invalid records before retention was enabled.");
                 return;
             }
 
@@ -1226,11 +1559,11 @@ namespace GeotabDIGAdapter.Services
             };
             var parameters = new { MaintenanceTypeId = (short)maintenanceType.Id };
 
-            var results = await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            var results = await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 var repo = new BaseRepository<DbGdaDigMaintenanceLog>(adapterContext);
                 return await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
             return results.FirstOrDefault();
         }
 
@@ -1254,19 +1587,24 @@ namespace GeotabDIGAdapter.Services
                 RecordLastChangedUtc = recordedEndTimeUtc
             };
 
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
-                // A token source of this attempt's own, linked to the iteration's, as every other service's write uses.
-                // The persister cancels the source it is given when a write fails, before rethrowing, so an attempt that
-                // failed on the iteration's own source left it cancelled even after a retry succeeded - and the next
-                // statement of the iteration then threw OperationCanceledException, which this service treats as
-                // shutdown: the adapter stopped, with exit code 0.
+                // A token source of this attempt's own, linked to the iteration's, as every other service's write uses, so
+                // that nothing a failed attempt does to its source can reach a retry or the iteration's next statement. A
+                // cancelled source makes the next statement throw OperationCanceledException, which this service treats as
+                // shutdown.
                 using var attemptCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationTokenSource.Token);
                 try
                 {
                     await dbGdaDigMaintenanceLogPersister.PersistEntitiesToDatabaseAsync(adapterContext, new List<DbGdaDigMaintenanceLog> { dbGdaDigMaintenanceLog }, attemptCancellationTokenSource, MyGeotabAPIAdapter.Logging.LogLevel.Debug);
                     await adapterUOW.CommitAsync();
+                }
+                catch (OperationCanceledException) when (cancellationTokenSource.Token.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -1274,7 +1612,7 @@ namespace GeotabDIGAdapter.Services
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
 
             return recordedEndTimeUtc;
         }
@@ -1302,8 +1640,16 @@ namespace GeotabDIGAdapter.Services
         /// A failure is logged, recorded, and does NOT stop the iteration. Level 1 is independent of everything that
         /// follows it, and a statistics update that could not complete is no reason to leave the partitions uncreated.
         /// </para>
+        /// <para>
+        /// A failure of one table's statement is not a failure of the run (see <see cref="RunLevel1TableStatementCoreAsync"/>):
+        /// it is logged and counted, and the run goes on. A run that visited every candidate is recorded as successful even
+        /// when some of its tables failed, and its completion line is then a warning that counts them. Nothing but the
+        /// interval check reads a Level 1 record, so recording such a run as failed would not get the table fixed, and would
+        /// change only the spacing of the next run, which after a failed run is measured from its end. Level 2 records a run
+        /// with failed index operations the same way.
+        /// </para>
         /// </summary>
-        async Task ExecuteLevel1DatabaseMaintenanceIfDueAsync(CancellationTokenSource cancellationTokenSource)
+        internal async Task ExecuteLevel1DatabaseMaintenanceIfDueAsync(CancellationTokenSource cancellationTokenSource)
         {
             if (adapterConfiguration.EnableLevel1DigMaintenance == false)
             {
@@ -1318,13 +1664,14 @@ namespace GeotabDIGAdapter.Services
 
             logger.Info($"Starting Level 1 database maintenance.");
             var startTimeUtc = DateTime.UtcNow;
+            var failures = new Level1Failures();
             string summary;
             try
             {
                 summary = adapterContext.ProviderType switch
                 {
-                    ConnectionInfo.DataAccessProviderType.PostgreSQL => await ExecuteLevel1DatabaseMaintenance_PG_Async(cancellationTokenSource),
-                    ConnectionInfo.DataAccessProviderType.SQLServer => await ExecuteLevel1DatabaseMaintenance_MSSQL_Async(cancellationTokenSource),
+                    ConnectionInfo.DataAccessProviderType.PostgreSQL => await ExecuteLevel1DatabaseMaintenance_PG_Async(failures, cancellationTokenSource),
+                    ConnectionInfo.DataAccessProviderType.SQLServer => await ExecuteLevel1DatabaseMaintenance_MSSQL_Async(failures, cancellationTokenSource),
                     _ => throw new NotSupportedException($"The provider type '{adapterContext.ProviderType}' is not supported.")
                 };
             }
@@ -1336,14 +1683,24 @@ namespace GeotabDIGAdapter.Services
             }
 
             var endTimeUtc = await PersistMaintenanceLogAsync(DigMaintenanceType.Level1, startTimeUtc, true, cancellationTokenSource);
-            logger.Info($"Level 1 database maintenance completed successfully: {summary}. Duration: {endTimeUtc - startTimeUtc}");
+            if (failures.FailedTables == 0)
+            {
+                logger.Info($"Level 1 database maintenance completed successfully: {summary}. Duration: {endTimeUtc - startTimeUtc}");
+            }
+            else
+            {
+                // Still a successful run (see the summary above): the warning, with an Error line for each failed table, is what says that tables went unmaintained.
+                logger.Warn($"Level 1 database maintenance completed with {failures.FailedTables} table(s) failed; see the errors above. {char.ToUpperInvariant(summary[0])}{summary[1..]}. The run is recorded as successful, and the failed tables will be attempted again in the next run. Duration: {endTimeUtc - startTimeUtc}");
+            }
         }
 
         /// <summary>
-        /// Level 1 on PostgreSQL: VACUUM and ANALYZE, or ANALYZE alone, the gda tables that need it.
+        /// Level 1 on PostgreSQL: VACUUM and ANALYZE, or ANALYZE alone, the gda tables that need it. A table whose statement
+        /// fails without ending the run is counted in <paramref name="failures"/>, and the run goes on to the next table.
         /// </summary>
-        /// <returns>A summary of what was done, for the completion log line.</returns>
-        async Task<string> ExecuteLevel1DatabaseMaintenance_PG_Async(CancellationTokenSource cancellationTokenSource)
+        /// <param name="failures">The run's tables that failed without ending it.</param>
+        /// <returns>A summary of what was done, for the completion log line; a failed table is not counted in it.</returns>
+        async Task<string> ExecuteLevel1DatabaseMaintenance_PG_Async(Level1Failures failures, CancellationTokenSource cancellationTokenSource)
         {
             var candidates = await ReadMaintenanceViewAsync<DbGdavwStatForLevel1DigMaintenance_PG>(digAdapterDatabaseObjectNames.VwStatsForLevel1DigMaintenanceName, cancellationTokenSource);
             if (candidates.Count == 0)
@@ -1369,26 +1726,34 @@ namespace GeotabDIGAdapter.Services
                 if (action == DigLevel1Action.VacuumAndAnalyze)
                 {
                     logger.Info($"Vacuuming & analyzing table {candidate.SchemaName}.{candidate.TableName} [dead tuple ratio: {candidate.PctDeadTuples?.ToString() ?? "n/a"}; dead tuples: {candidate.DeadTuples}].");
-                    var duration = await ExecuteMaintenanceStatementAsync($"VACUUM (ANALYZE) \"{candidate.SchemaName}\".\"{candidate.TableName}\";", cancellationTokenSource);
-                    logger.Info($"Vacuumed and analyzed table {candidate.SchemaName}.{candidate.TableName} in {duration.TotalSeconds} seconds.");
-                    vacuumed++;
+                    var duration = await RunLevel1TableStatementAsync(failures, $"VACUUM (ANALYZE) \"{candidate.SchemaName}\".\"{candidate.TableName}\";", $"vacuum and analyze table {candidate.SchemaName}.{candidate.TableName}", cancellationTokenSource);
+                    if (duration != null)
+                    {
+                        logger.Info($"Vacuumed and analyzed table {candidate.SchemaName}.{candidate.TableName} in {duration.Value.TotalSeconds} seconds.");
+                        vacuumed++;
+                    }
                 }
                 else
                 {
                     logger.Info($"Analyzing table {candidate.SchemaName}.{candidate.TableName} [modification ratio since last analyze: {candidate.PctModsSinceLastAnalyze?.ToString() ?? "n/a"}].");
-                    var duration = await ExecuteMaintenanceStatementAsync($"ANALYZE \"{candidate.SchemaName}\".\"{candidate.TableName}\";", cancellationTokenSource);
-                    logger.Info($"Analyzed table {candidate.SchemaName}.{candidate.TableName} in {duration.TotalSeconds} seconds.");
-                    analyzed++;
+                    var duration = await RunLevel1TableStatementAsync(failures, $"ANALYZE \"{candidate.SchemaName}\".\"{candidate.TableName}\";", $"analyze table {candidate.SchemaName}.{candidate.TableName}", cancellationTokenSource);
+                    if (duration != null)
+                    {
+                        logger.Info($"Analyzed table {candidate.SchemaName}.{candidate.TableName} in {duration.Value.TotalSeconds} seconds.");
+                        analyzed++;
+                    }
                 }
             }
             return $"{vacuumed} table(s) vacuumed and analyzed and {analyzed} analyzed, of {candidates.Count} candidate(s)";
         }
 
         /// <summary>
-        /// Level 1 on SQL Server: UPDATE STATISTICS on the gda tables that need it.
+        /// Level 1 on SQL Server: UPDATE STATISTICS on the gda tables that need it. A table whose statement fails without
+        /// ending the run is counted in <paramref name="failures"/>, and the run goes on to the next table.
         /// </summary>
-        /// <returns>A summary of what was done, for the completion log line.</returns>
-        async Task<string> ExecuteLevel1DatabaseMaintenance_MSSQL_Async(CancellationTokenSource cancellationTokenSource)
+        /// <param name="failures">The run's tables that failed without ending it.</param>
+        /// <returns>A summary of what was done, for the completion log line; a failed table is not counted in it.</returns>
+        async Task<string> ExecuteLevel1DatabaseMaintenance_MSSQL_Async(Level1Failures failures, CancellationTokenSource cancellationTokenSource)
         {
             var candidates = await ReadMaintenanceViewAsync<DbGdavwStatForLevel1DigMaintenance_MSSQL>(digAdapterDatabaseObjectNames.VwStatsForLevel1DigMaintenanceName, cancellationTokenSource);
             if (candidates.Count == 0)
@@ -1411,9 +1776,12 @@ namespace GeotabDIGAdapter.Services
                 }
 
                 logger.Info($"Updating statistics for table {candidate.SchemaName}.{candidate.TableName} [modifications since last statistics update: {candidate.PctModsSinceLastStatsUpdate:0.##}% of {candidate.RecordCount:N0} row(s)].");
-                var duration = await ExecuteMaintenanceStatementAsync($"UPDATE STATISTICS [{candidate.SchemaName}].[{candidate.TableName}];", cancellationTokenSource);
-                logger.Info($"Updated statistics on table {candidate.SchemaName}.{candidate.TableName} in {duration.TotalSeconds} seconds.");
-                updated++;
+                var duration = await RunLevel1TableStatementAsync(failures, $"UPDATE STATISTICS [{candidate.SchemaName}].[{candidate.TableName}];", $"update statistics on table {candidate.SchemaName}.{candidate.TableName}", cancellationTokenSource);
+                if (duration != null)
+                {
+                    logger.Info($"Updated statistics on table {candidate.SchemaName}.{candidate.TableName} in {duration.Value.TotalSeconds} seconds.");
+                    updated++;
+                }
             }
             return $"statistics updated on {updated} table(s), of {candidates.Count} candidate(s)";
         }
@@ -1426,7 +1794,7 @@ namespace GeotabDIGAdapter.Services
         /// operations after that pause is released.
         /// </summary>
         /// <returns><c>false</c> if the other services did not pause for its offline operations; otherwise <c>true</c>.</returns>
-        async Task<bool> ExecuteLevel2DatabaseMaintenanceIfDueAsync(CancellationTokenSource cancellationTokenSource)
+        internal async Task<bool> ExecuteLevel2DatabaseMaintenanceIfDueAsync(CancellationTokenSource cancellationTokenSource)
         {
             var level2Run = await PlanLevel2DatabaseMaintenanceAsync(DateTime.UtcNow, cancellationTokenSource);
             if (level2Run.IsDue == false)
@@ -1553,32 +1921,44 @@ namespace GeotabDIGAdapter.Services
             const string sql = @"SELECT COALESCE(has_function_privilege(to_regprocedure('public.pgstattuple(regclass)'), 'EXECUTE'), false) AS ""IsAvailable"",
     to_regprocedure('public.pgstattuple(regclass)') IS NOT NULL AS ""ExistsInPublic"",
     (SELECT n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pgstattuple') AS ""ExtensionSchema"";";
-            var results = await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            var results = await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 var repo = new BaseRepository<DigPgstattupleProbeResult>(adapterContext);
                 return await repo.QueryAsync(sql, null, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
             return results.FirstOrDefault() ?? new DigPgstattupleProbeResult();
         }
 
         /// <summary>
-        /// One index operation a Level 2 run has decided on: its statement, what to log around it, and whether it needs the
-        /// other services paused (see <see cref="DigMaintenancePolicy.RequiresPause"/>).
+        /// One index operation a Level 2 run has decided on: its statement, what to log around it, whether it needs the
+        /// other services paused (see <see cref="DigMaintenancePolicy.RequiresPause"/>), and the table its index belongs to -
+        /// on PostgreSQL the view's table, which for a partitioned table is the partition - so that a lock timeout can pass
+        /// over the table's other operations. Internal, with <see cref="Level2Batch"/>, for the unit tests of
+        /// <see cref="RunLevel2OperationsCoreAsync"/>.
         /// </summary>
-        sealed class Level2Operation
+        internal sealed class Level2Operation
         {
             public string Statement { get; init; } = string.Empty;
             public string StartMessage { get; init; } = string.Empty;
             public Func<TimeSpan, string> DoneMessage { get; init; } = duration => string.Empty;
             public bool RequiresPause { get; init; }
             public string TallyKey { get; init; } = string.Empty;
+            public string SchemaName { get; init; } = string.Empty;
+            public string TableName { get; init; } = string.Empty;
+
+            /// <summary>
+            /// The operation, its index and table (and partition), for the line logged if it fails: "rebuild index X on table gda.Y".
+            /// </summary>
+            public string Description { get; init; } = string.Empty;
         }
 
         /// <summary>
         /// A Level 2 run: planned before any pause is taken, its offline operations run inside the pause and its online
-        /// operations after it, and then recorded once.
+        /// operations after it, and then recorded once. <see cref="Failed"/> is set by a failure that ends the run;
+        /// <see cref="FailedOperations"/> counts the index operations that failed without ending it, each lock timeout's
+        /// among them, and <see cref="LockSkippedTables"/> holds the tables passed over after a lock timeout.
         /// </summary>
-        sealed class Level2Batch
+        internal sealed class Level2Batch
         {
             public DateTime StartTimeUtc { get; init; }
             public DateTime? StopTimeUtc { get; init; }
@@ -1587,6 +1967,9 @@ namespace GeotabDIGAdapter.Services
             public Dictionary<string, int> Tally { get; } = new Dictionary<string, int>();
             public bool Failed { get; set; }
             public bool StoppedByWindow { get; set; }
+            public int FailedOperations { get; set; }
+            public HashSet<(string SchemaName, string TableName)> LockSkippedTables { get; } = new HashSet<(string SchemaName, string TableName)>();
+            public int LockTimeoutCount { get; set; }
             public int Maintained => Tally.Values.Sum();
         }
 
@@ -1617,7 +2000,7 @@ namespace GeotabDIGAdapter.Services
                 switch (adapterContext.ProviderType)
                 {
                     case ConnectionInfo.DataAccessProviderType.PostgreSQL:
-                        await DropInvalidConcurrentRebuildLeftoversAsync(stopTimeUtc, cancellationTokenSource);
+                        await DropInvalidConcurrentRebuildLeftoversAsync(batch, stopTimeUtc, cancellationTokenSource);
                         await PlanLevel2Operations_PG_Async(batch, cancellationTokenSource);
                         break;
                     case ConnectionInfo.DataAccessProviderType.SQLServer:
@@ -1645,10 +2028,42 @@ namespace GeotabDIGAdapter.Services
 
         /// <summary>
         /// Runs one phase of a Level 2 run - its offline operations inside the pause, or its online ones after it - in the
-        /// order they were planned. It stops at the end of the maintenance window, and at the first failure, which is
-        /// logged and makes the run a failed one.
+        /// order they were planned: see <see cref="RunLevel2OperationsCoreAsync"/>.
         /// </summary>
         async Task RunLevel2OperationsAsync(Level2Batch batch, List<Level2Operation> operations, string phaseDescription, CancellationTokenSource cancellationTokenSource)
+        {
+            await RunLevel2OperationsCoreAsync(batch, operations, phaseDescription, statement => ExecuteMaintenanceStatementAsync(statement, cancellationTokenSource),
+                logger, LogLevel2IndexOperationFailure, LogLevel2Failure, cancellationTokenSource.Token);
+        }
+
+        /// <summary>
+        /// Runs one phase of a Level 2 run, given how to execute a statement (<paramref name="executeStatementAsync"/>, which
+        /// returns how long it took) and how to log, so that the unit tests can run it without a database. It stops at the
+        /// end of the maintenance window. A failed operation is handled by what
+        /// <see cref="DatabaseResilienceHelper.ClassifyMaintenanceStatementFailure(Exception)"/> says it means for the run:
+        /// <list type="bullet">
+        /// <item>The database refused this one statement: it is logged, once, through <paramref name="logIndexOperationFailure"/>,
+        /// with the operation, its index and table and the database's message, counted in
+        /// <see cref="Level2Batch.FailedOperations"/>, and the phase goes on. One index that can't be maintained used to fail
+        /// the whole run, on every run, and the online phase was skipped after a failed offline operation; it no longer is.</item>
+        /// <item>A lock timeout: the same, and the table is passed over for the rest of the run (<see cref="Level2Batch.LockSkippedTables"/>),
+        /// since its other statements would wait for the same lock. A second lock timeout in the run - a leftover drop's
+        /// counts too - ends the run instead, as below, after an Error line saying so.</item>
+        /// <item>Anything else ends the run as every failure used to: logged through <paramref name="logRunEndingFailure"/>,
+        /// <see cref="Level2Batch.Failed"/> set, and the phase stops - and with it the online phase, if this was the offline
+        /// one. A bare cancellation or <see cref="AdapterDatabaseConnectionException"/> propagates, as before.</item>
+        /// </list>
+        /// </summary>
+        /// <param name="batch">The run.</param>
+        /// <param name="operations">The phase's operations, in order.</param>
+        /// <param name="phaseDescription">What the phase's operations are, for the line that starts it.</param>
+        /// <param name="executeStatementAsync">Executes one statement, and returns how long it took.</param>
+        /// <param name="logger">The logger for the phase's Info and Error lines.</param>
+        /// <param name="logIndexOperationFailure">Logs, at Error, an operation's failure that doesn't end the run, with the message given.</param>
+        /// <param name="logRunEndingFailure">Logs a failure that ends the run.</param>
+        /// <param name="cancellationToken">Stops the phase before its next operation.</param>
+        internal static async Task RunLevel2OperationsCoreAsync(Level2Batch batch, List<Level2Operation> operations, string phaseDescription, Func<string, Task<TimeSpan>> executeStatementAsync,
+            Logger logger, Action<Exception, string> logIndexOperationFailure, Action<Exception> logRunEndingFailure, CancellationToken cancellationToken)
         {
             if (operations.Count == 0 || batch.Failed == true || batch.StoppedByWindow == true)
             {
@@ -1658,7 +2073,7 @@ namespace GeotabDIGAdapter.Services
             logger.Info($"Level 2: {operations.Count} {phaseDescription}.");
             foreach (var operation in operations)
             {
-                cancellationTokenSource.Token.ThrowIfCancellationRequested();
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (batch.StopTimeUtc != null && DateTime.UtcNow > batch.StopTimeUtc.Value)
                 {
@@ -1667,25 +2082,221 @@ namespace GeotabDIGAdapter.Services
                     return;
                 }
 
+                // A table whose statement stopped at a lock timeout is passed over for the rest of the run, with no statement.
+                if (batch.LockSkippedTables.Contains((operation.SchemaName, operation.TableName)))
+                {
+                    continue;
+                }
+
                 logger.Info(operation.StartMessage);
                 try
                 {
-                    var duration = await ExecuteMaintenanceStatementAsync(operation.Statement, cancellationTokenSource);
+                    var duration = await executeStatementAsync(operation.Statement);
                     logger.Info(operation.DoneMessage(duration));
                     batch.Tally[operation.TallyKey] = batch.Tally.GetValueOrDefault(operation.TallyKey) + 1;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException && ex is not AdapterDatabaseConnectionException)
                 {
-                    LogLevel2Failure(ex);
-                    batch.Failed = true;
-                    return;
+                    if (TryCountLevel2OperationFailure(batch, ex, operation.Description, (operation.SchemaName, operation.TableName), logger, logIndexOperationFailure) == false)
+                    {
+                        logRunEndingFailure(ex);
+                        batch.Failed = true;
+                        return;
+                    }
                 }
             }
         }
 
         /// <summary>
-        /// Records a Level 2 run once both of its phases are over: a failed row if either failed; nothing if the window
-        /// closed before any index was maintained (so that it runs in the next window); otherwise a successful row.
+        /// Handles the failure of one Level 2 statement that is the one object's (see
+        /// <see cref="DatabaseResilienceHelper.ClassifyMaintenanceStatementFailure(Exception)"/>): logs it through
+        /// <paramref name="logIndexOperationFailure"/>, counts it in <see cref="Level2Batch.FailedOperations"/>, and for a lock
+        /// timeout adds <paramref name="table"/>, if there is one, to <see cref="Level2Batch.LockSkippedTables"/>. A second lock
+        /// timeout in the run is not the object's: it is logged at Error as ending the run, and handled as a failure that
+        /// ends it.
+        /// </summary>
+        /// <param name="batch">The run.</param>
+        /// <param name="ex">The statement's failure.</param>
+        /// <param name="operationDescription">The operation, its index and table (and partition), as in "rebuild index X on table gda.Y".</param>
+        /// <param name="table">The table to pass over after a lock timeout, or <c>null</c> where there is none to pass over.</param>
+        /// <param name="logger">The logger for the line saying that a second lock timeout ended the run.</param>
+        /// <param name="logIndexOperationFailure">Logs, at Error, a failure that doesn't end the run, with the message given.</param>
+        /// <returns><c>true</c> if the failure was the one object's and the run goes on; <c>false</c> if it ends the run, which the caller handles.</returns>
+        static bool TryCountLevel2OperationFailure(Level2Batch batch, Exception ex, string operationDescription, (string SchemaName, string TableName)? table, Logger logger, Action<Exception, string> logIndexOperationFailure)
+        {
+            var failureScope = DatabaseResilienceHelper.ClassifyMaintenanceStatementFailure(ex);
+            if (failureScope == MaintenanceStatementFailureScope.RunEnding)
+            {
+                return false;
+            }
+
+            var databaseMessage = ex.GetBaseException().Message;
+            if (failureScope == MaintenanceStatementFailureScope.ThisTableLocked)
+            {
+                batch.LockTimeoutCount++;
+                if (batch.LockTimeoutCount > 1)
+                {
+                    logger.Error($"Level 2 database maintenance could not {operationDescription}, because it waited longer than the lock timeout for a lock on the table. The database's message: {databaseMessage} This is the second lock timeout in this run, which ends the run; it is recorded as a failed run.");
+                    return false;
+                }
+                batch.FailedOperations++;
+                var passedOver = table != null ? "the table's other indexes are passed over for the rest of this run, and " : string.Empty;
+                if (table != null)
+                {
+                    batch.LockSkippedTables.Add(table.Value);
+                }
+                logIndexOperationFailure(ex, $"Level 2 database maintenance could not {operationDescription}, because it waited longer than the lock timeout for a lock on the table. The database's message: {databaseMessage} This index operation is counted as failed; {passedOver}the run goes on. A second lock timeout in this run would end it");
+                return true;
+            }
+
+            batch.FailedOperations++;
+            logIndexOperationFailure(ex, $"Level 2 database maintenance could not {operationDescription}. The database's message: {databaseMessage} This index operation is counted as failed, and the run goes on to the next index");
+            return true;
+        }
+
+        /// <summary>
+        /// The tables of one Level 1 run whose statement failed without ending it, how many lock timeouts there have been, and
+        /// how long the statements that timed out have taken between them (<see cref="Level1TimeoutBudget"/>). The two kinds
+        /// of timeout are counted apart: a statement timeout is not a lock timeout. Internal for the unit tests of
+        /// <see cref="RunLevel1TableStatementCoreAsync"/>.
+        /// </summary>
+        internal sealed class Level1Failures
+        {
+            public int FailedTables { get; set; }
+            public int LockTimeoutCount { get; set; }
+            public TimeSpan TimedOutStatementTime { get; set; }
+        }
+
+        /// <summary>
+        /// Runs one Level 1 table's statement: see <see cref="RunLevel1TableStatementCoreAsync"/>.
+        /// </summary>
+        /// <returns>How long the statement took, or <c>null</c> if it failed without ending the run.</returns>
+        Task<TimeSpan?> RunLevel1TableStatementAsync(Level1Failures failures, string statement, string operationDescription, CancellationTokenSource cancellationTokenSource)
+        {
+            return RunLevel1TableStatementCoreAsync(failures, statement, operationDescription, statementToExecute => ExecuteMaintenanceStatementAsync(statementToExecute, cancellationTokenSource),
+                Level1TimeProvider, logger, LogLevel1TableFailure);
+        }
+
+        /// <summary>
+        /// Runs one Level 1 table's statement, given how to execute it (<paramref name="executeStatementAsync"/>, which returns
+        /// how long it took), the clock that times it and how to log, so that the unit tests can run it without a database. A
+        /// failure is handled by what <see cref="DatabaseResilienceHelper.ClassifyLevel1TableStatementFailure(Exception)"/>
+        /// says it means for the run, as a Level 2 index operation's is:
+        /// <list type="bullet">
+        /// <item>The database refused the table's statement: it is logged, once, through <paramref name="logTableFailure"/>,
+        /// with the operation, its table and the database's message, counted in <see cref="Level1Failures.FailedTables"/>, and
+        /// the run goes on to the next table. One table that can't be maintained - a missing permission on SQL Server, an error
+        /// raised by an index expression that ANALYZE evaluates, a trigger refusing UPDATE STATISTICS - used to fail the whole
+        /// run, on every run, leaving every table after it unmaintained. (On PostgreSQL, VACUUM and ANALYZE don't refuse a table
+        /// the login may not maintain: they skip it with a server warning, and it is logged as maintained.)</item>
+        /// <item>A lock timeout: the same, the first time in a run. A second lock timeout ends the run instead: an Error line
+        /// says so, and the failure is rethrown, so that a database whose tables are all locked costs at most two lock_timeout
+        /// waits, not one for every table.</item>
+        /// <item>A statement that timed out - a statement_timeout or transaction_timeout set for the adapter's login or database,
+        /// a cancel of the statement, or the command timeout: the same, with how long the statement's call took, retries
+        /// included, and the provider's message, and that time, as <paramref name="timeProvider"/> measured it, is added to
+        /// <see cref="Level1Failures.TimedOutStatementTime"/>. The timeout that brings that total to
+        /// <see cref="Level1TimeoutBudget"/> or more ends the run instead: an Error line says so, and the failure is rethrown,
+        /// its table not counted. A timeout used to end the run, on every run: a statement_timeout shorter than one large
+        /// table's maintenance left every table after it unmaintained.</item>
+        /// <item>Anything else - a stop, a lost connection, a database-wide error, a non-database exception - is rethrown
+        /// unchanged, and ends the run as it always has: the caller logs it and records a failed run, except for a stop (an
+        /// <see cref="OperationCanceledException"/>), which it lets through without an Error or a record, and an
+        /// <see cref="AdapterDatabaseConnectionException"/>, which it leaves to the service's handler. A pg_terminate_backend
+        /// of the statement's session (57P01) is a lost connection: the statement is retried as for one
+        /// (<see cref="MaxMaintenanceStatementRetries"/>), and the run ends if the retries end the same way. A
+        /// pg_cancel_backend (57014) is a timeout: it fails only the table.</item>
+        /// </list>
+        /// </summary>
+        /// <param name="failures">The run's failures so far.</param>
+        /// <param name="statement">The table's statement.</param>
+        /// <param name="operationDescription">The operation and its table, as in "analyze table gda.Y", for the line logged if it fails.</param>
+        /// <param name="executeStatementAsync">Executes the statement, and returns how long it took.</param>
+        /// <param name="timeProvider">The clock that times the statement's call, retries included, for the time a timed-out statement took.</param>
+        /// <param name="logger">The logger for the line saying that a second lock timeout, or the timeouts' time, ended the run.</param>
+        /// <param name="logTableFailure">Logs, at Error, a failure that doesn't end the run, with the message given.</param>
+        /// <returns>How long the statement took, or <c>null</c> if it failed without ending the run.</returns>
+        internal static async Task<TimeSpan?> RunLevel1TableStatementCoreAsync(Level1Failures failures, string statement, string operationDescription, Func<string, Task<TimeSpan>> executeStatementAsync,
+            TimeProvider timeProvider, Logger logger, Action<Exception, string> logTableFailure)
+        {
+            var startTimestamp = timeProvider.GetTimestamp();
+            try
+            {
+                return await executeStatementAsync(statement);
+            }
+            catch (Exception ex) when (DatabaseResilienceHelper.ClassifyLevel1TableStatementFailure(ex) is var failureScope && failureScope != MaintenanceStatementFailureScope.RunEnding)
+            {
+                var databaseMessage = ex.GetBaseException().Message;
+                if (failureScope == MaintenanceStatementFailureScope.ThisTableTimedOut)
+                {
+                    var timedOutAfter = timeProvider.GetElapsedTime(startTimestamp);
+                    failures.TimedOutStatementTime += timedOutAfter;
+                    var timeoutMessage = $"Level 1 database maintenance could not {operationDescription}, because the statement timed out; it took {FormatLevel1Duration(timedOutAfter)} in all, retries included. The database's message: {ProviderMessage(ex)}";
+                    if (failures.TimedOutStatementTime >= Level1TimeoutBudget)
+                    {
+                        logger.Error($"{timeoutMessage} The statements that timed out in this run have taken {FormatLevel1Duration(failures.TimedOutStatementTime)} in all, which reaches the limit of {FormatLevel1Duration(Level1TimeoutBudget)}; this ends the run, and it is recorded as a failed run.");
+                        throw;
+                    }
+                    failures.FailedTables++;
+                    logTableFailure(ex, $"{timeoutMessage} This table is counted as failed, and the run goes on to the next table. The statements that timed out in this run have taken {FormatLevel1Duration(failures.TimedOutStatementTime)} in all; a timeout that brings that to {FormatLevel1Duration(Level1TimeoutBudget)} ends the run");
+                    return null;
+                }
+                if (failureScope == MaintenanceStatementFailureScope.ThisTableLocked)
+                {
+                    failures.LockTimeoutCount++;
+                    if (failures.LockTimeoutCount > 1)
+                    {
+                        logger.Error($"Level 1 database maintenance could not {operationDescription}, because it waited longer than the lock timeout for a lock on the table. The database's message: {databaseMessage} This is the second lock timeout in this run, which ends the run; it is recorded as a failed run.");
+                        throw;
+                    }
+                    failures.FailedTables++;
+                    logTableFailure(ex, $"Level 1 database maintenance could not {operationDescription}, because it waited longer than the lock timeout for a lock on the table. The database's message: {databaseMessage} This table is counted as failed, and the run goes on to the next table. A second lock timeout in this run would end it");
+                    return null;
+                }
+                failures.FailedTables++;
+                logTableFailure(ex, $"Level 1 database maintenance could not {operationDescription}. The database's message: {databaseMessage} This table is counted as failed, and the run goes on to the next table");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// The message of the first provider exception in the failure's chain - SqlClient's SqlException, or Npgsql's
+        /// PostgresException or NpgsqlException, each a <see cref="System.Data.Common.DbException"/> - or, if there is none,
+        /// of its innermost exception. For a timeout it is what the database or its client said: the innermost exception of
+        /// SqlClient's command timeout is a Win32Exception, "The wait operation timed out", which doesn't say what timed out.
+        /// </summary>
+        static string ProviderMessage(Exception exception)
+        {
+            for (Exception? nestedException = exception; nestedException != null; nestedException = nestedException.InnerException)
+            {
+                if (nestedException is System.Data.Common.DbException)
+                {
+                    return nestedException.Message;
+                }
+            }
+            return exception.GetBaseException().Message;
+        }
+
+        /// <summary>
+        /// A duration for a Level 1 timeout's line, as hh:mm:ss, cut down to the whole second rather than rounded: the same for
+        /// a statement's own time and for the run's running total, so that a statement's time never shows as more than the
+        /// total it is part of, and a total still under <see cref="Level1TimeoutBudget"/> never shows as the limit.
+        /// </summary>
+        static string FormatLevel1Duration(TimeSpan duration) => TimeSpan.FromSeconds(Math.Floor(duration.TotalSeconds)).ToString();
+
+        void LogLevel1TableFailure(Exception ex, string message)
+        {
+            exceptionHelper.LogException(ex, NLogLogLevelName.Error, message);
+        }
+
+        /// <summary>
+        /// Records a Level 2 run once both of its phases are over: a failed row if a failure ended it; nothing if the window
+        /// closed before any index was maintained (so that it runs in the next window); otherwise a successful row - also
+        /// when some of its index operations failed without ending it, the warning that then completes it being what says
+        /// so. Recording such a run as failed would not get the index fixed, and would change the schedule: the PostgreSQL
+        /// view measures its large indexes again once a week, counted from the last successful run, so a failed run would
+        /// have them measured on every run; and a failed run is spaced from its end, which would start each night's run
+        /// later in the window.
         /// </summary>
         async Task FinishLevel2DatabaseMaintenanceAsync(Level2Batch batch, CancellationTokenSource cancellationTokenSource)
         {
@@ -1699,7 +2310,7 @@ namespace GeotabDIGAdapter.Services
             {
                 // The window closed before a single index was maintained. That is not a successful run, and recording one
                 // would put the next attempt a whole interval away, past the next window.
-                logger.Warn($"Level 2 database maintenance stopped before maintaining any index, because its maintenance window ended at {batch.StopTimeUtc:yyyy-MM-dd HH:mm} UTC. Nothing has been recorded, so it will run in the next window. If this happens in every window, finding the indexes to maintain takes longer than the window: lengthen the window. Duration: {DateTime.UtcNow - batch.StartTimeUtc}");
+                logger.Warn(Level2StoppedByWindowMessage(batch, DateTime.UtcNow - batch.StartTimeUtc));
                 return;
             }
 
@@ -1709,12 +2320,37 @@ namespace GeotabDIGAdapter.Services
                     ? $"{batch.Tally.GetValueOrDefault("reindexed")} index(es) reindexed, of {batch.CandidateCount} candidate(s)"
                     : $"{batch.Tally.GetValueOrDefault("rebuilt whole")} index(es) rebuilt whole, {batch.Tally.GetValueOrDefault("partition rebuilt")} partition(s) rebuilt and {batch.Tally.GetValueOrDefault("partition reorganized")} reorganized, of {batch.CandidateCount} candidate(s)";
             var endTimeUtc = await PersistMaintenanceLogAsync(DigMaintenanceType.Level2, batch.StartTimeUtc, true, cancellationTokenSource);
-            logger.Info($"Level 2 database maintenance completed successfully: {summary}. Duration: {endTimeUtc - batch.StartTimeUtc}");
+            if (batch.FailedOperations == 0)
+            {
+                logger.Info($"Level 2 database maintenance completed successfully: {summary}. Duration: {endTimeUtc - batch.StartTimeUtc}");
+            }
+            else
+            {
+                var lockSkippedTablesNote = batch.LockSkippedTables.Count > 0 ? $"; {batch.LockSkippedTables.Count} table(s) passed over for the rest of this run after a lock timeout" : string.Empty;
+                logger.Warn($"Level 2 database maintenance completed with {batch.FailedOperations} index operation(s) failed; see the errors above{lockSkippedTablesNote}. {char.ToUpperInvariant(summary[0])}{summary[1..]}. The run is recorded as successful, and the failed operations will be attempted again in the next run. Duration: {endTimeUtc - batch.StartTimeUtc}");
+            }
+        }
+
+        /// <summary>
+        /// The warning for a Level 2 run whose maintenance window closed before any index was maintained, with how many index
+        /// operations failed before then, if any. Internal for the unit tests.
+        /// </summary>
+        /// <param name="batch">The run.</param>
+        /// <param name="duration">How long the run took.</param>
+        internal static string Level2StoppedByWindowMessage(Level2Batch batch, TimeSpan duration)
+        {
+            var failedOperationsNote = batch.FailedOperations > 0 ? $" {batch.FailedOperations} index operation(s) failed before then; see the errors above." : string.Empty;
+            return $"Level 2 database maintenance stopped before maintaining any index, because its maintenance window ended at {batch.StopTimeUtc:yyyy-MM-dd HH:mm} UTC.{failedOperationsNote} Nothing has been recorded, so it will run in the next window. If this happens in every window, finding the indexes to maintain takes longer than the window: lengthen the window. Duration: {duration}";
         }
 
         void LogLevel2Failure(Exception ex)
         {
             exceptionHelper.LogException(ex, NLogLogLevelName.Error, $"{CurrentClassName} Level 2 database maintenance failed. It will be attempted again in {adapterConfiguration.Level2DigMaintenanceIntervalMinutes} minute(s)");
+        }
+
+        void LogLevel2IndexOperationFailure(Exception ex, string message)
+        {
+            exceptionHelper.LogException(ex, NLogLogLevelName.Error, message);
         }
 
         /// <summary>
@@ -1732,8 +2368,8 @@ namespace GeotabDIGAdapter.Services
                 return;
             }
 
-            logger.Info($"Found {candidates.Count} index(es) that may need Level 2 maintenance. Duration: {retrievalStopwatch.Elapsed}");
-            logger.Info($"> Indexes are reindexed where the bloat ratio exceeds {DigMaintenanceThresholds.PG_ReindexThreshold_BloatRatio} AND the index size exceeds {DigMaintenanceThresholds.PG_ReindexThreshold_IndexSizeBytes} bytes.");
+            logger.Info($"Found {candidates.Count} index(es) that may need Level 2 maintenance; {candidates.Count(candidate => candidate.IndexBloatRatioMeasured)} were measured with pgstattuple, the rest ruled out from the catalog. Duration: {retrievalStopwatch.Elapsed}");
+            logger.Info($"> Indexes are reindexed where the bloat ratio exceeds {DigMaintenanceThresholds.PG_ReindexThreshold_BloatRatio} AND the index size exceeds {DigMaintenanceThresholds.PG_ReindexThreshold_IndexSizeBytes} bytes, and only where measured.");
 
             foreach (var candidate in candidates)
             {
@@ -1756,7 +2392,10 @@ namespace GeotabDIGAdapter.Services
                     StartMessage = $"Reindexing index {name}{how} [bloat ratio: {candidate.IndexBloatRatio:0.####}; index size: {candidate.IndexSizeText}].",
                     DoneMessage = duration => $"Reindexed index {name} in {duration.TotalSeconds} seconds.",
                     RequiresPause = DigMaintenancePolicy.RequiresPause(action),
-                    TallyKey = "reindexed"
+                    TallyKey = "reindexed",
+                    SchemaName = candidate.SchemaName,
+                    TableName = candidate.TableName,
+                    Description = $"reindex index {name}{(concurrently ? " concurrently" : string.Empty)} on table {candidate.SchemaName}.{candidate.TableName}"
                 });
             }
         }
@@ -1767,19 +2406,27 @@ namespace GeotabDIGAdapter.Services
         /// with a <c>_ccnew</c> or <c>_ccold</c> suffix; it serves no query but is still maintained on every write, so each
         /// interrupted run would otherwise leave one more behind. Dropped concurrently, so that writers are not blocked. Like every
         /// other index operation, no drop is started after the maintenance window has ended.
+        /// <para>
+        /// A drop that fails is handled as a failed index operation is (see <see cref="TryCountLevel2OperationFailure"/>): one
+        /// the database refused is logged and counted in the run's <see cref="Level2Batch.FailedOperations"/>, and the run
+        /// goes on - the leftover is dropped by a later run. Its lock timeout counts toward the run's limit of one, and passes
+        /// over the leftover's table for the rest of the run - its other leftovers and its planned operations - as any other
+        /// lock timeout passes over its table. Any other failure ends the run, as it always has.
+        /// </para>
         /// </summary>
-        async Task DropInvalidConcurrentRebuildLeftoversAsync(DateTime? stopTimeUtc, CancellationTokenSource cancellationTokenSource)
+        async Task DropInvalidConcurrentRebuildLeftoversAsync(Level2Batch batch, DateTime? stopTimeUtc, CancellationTokenSource cancellationTokenSource)
         {
-            const string sql = @"SELECT c.relname AS ""IndexName""
+            const string sql = @"SELECT c.relname AS ""IndexName"", t.relname AS ""TableName""
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'gda' AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*$';";
-            var leftovers = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async pollyContext =>
+            var leftovers = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
             {
                 var repo = new BaseRepository<DigInvalidIndex>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
                 return await repo.QueryAsync(sql, null, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
 
             foreach (var leftover in leftovers)
             {
@@ -1792,8 +2439,25 @@ WHERE n.nspname = 'gda' AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*
                 {
                     continue;
                 }
+                // A table whose drop stopped at a lock timeout is passed over for the rest of the run, as in the operations loop.
+                var table = ("gda", leftover.TableName);
+                if (batch.LockSkippedTables.Contains(table))
+                {
+                    continue;
+                }
                 logger.Warn($"Dropping index gda.{leftover.IndexName}: it is an INVALID index left behind by an interrupted concurrent rebuild, which serves no query but is maintained on every write.");
-                await ExecuteMaintenanceStatementAsync($"DROP INDEX CONCURRENTLY IF EXISTS \"gda\".\"{leftover.IndexName}\";", cancellationTokenSource);
+                try
+                {
+                    await ExecuteMaintenanceStatementAsync($"DROP INDEX CONCURRENTLY IF EXISTS \"gda\".\"{leftover.IndexName}\";", cancellationTokenSource);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && ex is not AdapterDatabaseConnectionException)
+                {
+                    // One the database refused is logged and counted, and the run goes on; anything else ends it, as before.
+                    if (TryCountLevel2OperationFailure(batch, ex, $"drop the INVALID index gda.{leftover.IndexName} on table gda.{leftover.TableName}", table, logger, LogLevel2IndexOperationFailure) == false)
+                    {
+                        throw;
+                    }
+                }
             }
         }
 
@@ -1851,7 +2515,10 @@ WHERE n.nspname = 'gda' AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*
                             StartMessage = $"Rebuilding {description} [highly-fragmented partitions: {candidate.PctHighFragPartitions:0.##}%].",
                             DoneMessage = duration => $"Rebuilt {description} in {duration.TotalSeconds} seconds.",
                             RequiresPause = DigMaintenancePolicy.RequiresPause(action),
-                            TallyKey = "rebuilt whole"
+                            TallyKey = "rebuilt whole",
+                            SchemaName = candidate.SchemaName,
+                            TableName = candidate.TableName,
+                            Description = $"rebuild {description}"
                         });
                         lastIndexRebuiltWhole = (candidate.TableName, candidate.IndexName);
                         break;
@@ -1862,7 +2529,10 @@ WHERE n.nspname = 'gda' AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*
                             StartMessage = $"Rebuilding {description}{partitionDescription} [fragmentation: {candidate.FragmentationPct:0.##}%].",
                             DoneMessage = duration => $"Rebuilt {description}{partitionDescription} in {duration.TotalSeconds} seconds.",
                             RequiresPause = DigMaintenancePolicy.RequiresPause(action),
-                            TallyKey = "partition rebuilt"
+                            TallyKey = "partition rebuilt",
+                            SchemaName = candidate.SchemaName,
+                            TableName = candidate.TableName,
+                            Description = $"rebuild {description}{partitionDescription}"
                         });
                         break;
                     case DigLevel2Action.Reorganize:
@@ -1872,7 +2542,10 @@ WHERE n.nspname = 'gda' AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*
                             StartMessage = $"Reorganizing {description}{partitionDescription} [fragmentation: {candidate.FragmentationPct:0.##}%].",
                             DoneMessage = duration => $"Reorganized {description}{partitionDescription} in {duration.TotalSeconds} seconds.",
                             RequiresPause = DigMaintenancePolicy.RequiresPause(action),
-                            TallyKey = "partition reorganized"
+                            TallyKey = "partition reorganized",
+                            SchemaName = candidate.SchemaName,
+                            TableName = candidate.TableName,
+                            Description = $"reorganize {description}{partitionDescription}"
                         });
                         break;
                 }
@@ -1894,26 +2567,27 @@ WHERE n.nspname = 'gda' AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*
                 _ => throw new NotSupportedException($"The provider type '{adapterContext.ProviderType}' is not supported.")
             };
 
-            var results = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async pollyContext =>
+            var results = await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
             {
                 var repo = new BaseRepository<T>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
                 return await repo.QueryAsync(sql, null, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
             return results.ToList();
         }
 
         /// <summary>
         /// Executes one Level 1 or Level 2 statement on a connection of its own and outside any transaction - VACUUM
-        /// cannot run inside one - and returns how long it took.
+        /// cannot run inside one - with one attempt at a command timeout of <see cref="MaintenanceStatementCommandTimeoutSeconds"/>,
+        /// and returns how long it took.
         /// </summary>
         async Task<TimeSpan> ExecuteMaintenanceStatementAsync(string sql, CancellationTokenSource cancellationTokenSource)
         {
             var stopwatch = Stopwatch.StartNew();
-            await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForMaintenanceStatements.ExecuteAsync(async (pollyContext, _) =>
             {
-                var repo = new BaseRepository<DbGdaDigMaintenanceLog>(adapterContext, DatabaseResilienceHelper.MaxTimeoutSeconds);
+                var repo = new BaseRepository<DbGdaDigMaintenanceLog>(adapterContext, MaintenanceStatementCommandTimeoutSeconds);
                 await repo.ExecuteAsync(sql, null, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationTokenSource.Token);
             return stopwatch.Elapsed;
         }
 
@@ -2090,15 +2764,22 @@ WHERE n.nspname = 'gda' AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*
         /// <summary>
         /// Updates the <see cref="DbGdaOServiceTracking"/> record associated with the <see cref="DatabaseMaintenanceService"/> service.
         /// </summary>
-        async Task UpdateServiceTrackingRecordAsync()
+        /// <param name="cancellationToken">Ends the write, its retries, and the read of the service tracking record that precedes it.</param>
+        async Task UpdateServiceTrackingRecordAsync(CancellationToken cancellationToken)
         {
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 try
                 {
-                    await serviceTracker.UpdateDbOServiceTrackingRecordAsync(adapterContext, DIGAdapterService.DatabaseMaintenanceService, DateTime.UtcNow);
+                    await serviceTracker.UpdateDbOServiceTrackingRecordAsync(adapterContext, DIGAdapterService.DatabaseMaintenanceService, DateTime.UtcNow, cancellationToken: cancellationToken);
                     await adapterUOW.CommitAsync();
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -2106,7 +2787,7 @@ WHERE n.nspname = 'gda' AND NOT i.indisvalid AND c.relname ~ '_cc(new|old)[0-9]*
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
     }
 }

@@ -96,7 +96,7 @@ namespace MyGeotabAPIAdapter
             serviceRegistrations = new ConcurrentDictionary<string, bool>();
             foreach (var serviceOptions in serviceOptionsList)
             {
-                // Set the registration and DB maintenance pause status for each service to false initially. All services must register, even if some are disabled and subsequently shut-down. This is to ensure that DB maintenance won't start before all services are ready.
+                // Set the registration and DB maintenance pause status for each service to false initially. All services register, even if some are disabled and subsequently shut-down; one that hasn't registered yet is named in the warning logged when services don't pause for DB maintenance in time, but DB maintenance doesn't wait for it to register.
                 serviceRegistrations[serviceOptions.ServiceName] = false;
                 serviceDbMaintenancePauseStatuses[serviceOptions.ServiceName] = false;
 
@@ -177,13 +177,18 @@ namespace MyGeotabAPIAdapter
         }
 
         /// <inheritdoc/>
-        public async Task<bool> IsMyGeotabAccessibleAsync()
+        public async Task<bool> IsMyGeotabAccessibleAsync(CancellationToken cancellationToken = default)
         {
             try
             {
                 // Attempt a simple call to get MyGeotab version information.
-                var versionInformation = await myGeotabAPIHelper.GetVersionInformationAsync(adapterConfiguration.TimeoutSecondsForMyGeotabTasks);
+                var versionInformation = await myGeotabAPIHelper.GetVersionInformationAsync(adapterConfiguration.TimeoutSecondsForMyGeotabTasks, cancellationToken);
                 return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The adapter is stopping: neither accessible nor inaccessible.
+                throw;
             }
             catch (Exception)
             {
@@ -211,6 +216,9 @@ namespace MyGeotabAPIAdapter
 
             // Update the service's participation in DB maintenance pauses. Even though this is already set based on the ServiceOptions configured in Program.cs, some services may be disabled, in which case they will stop and no longer participate in DB maintenance pauses.
             serviceDbMaintenancePauseParticipation[serviceName] = participateInDatabaseMaintenancePauses;
+
+            // Track the pause of a service that registers without being listed in Program.cs, which would otherwise not be waited for until it had first paused.
+            serviceDbMaintenancePauseStatuses.TryAdd(serviceName, false);
         }
 
         /// <inheritdoc/>

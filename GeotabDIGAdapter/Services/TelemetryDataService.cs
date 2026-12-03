@@ -1,5 +1,6 @@
 ﻿using Dapper.Contrib.Extensions;
 using Dapper;
+using MyGeotabAPIAdapter;
 using MyGeotabAPIAdapter.Configuration;
 using MyGeotabAPIAdapter.Database;
 using MyGeotabAPIAdapter.Database.DataAccess;
@@ -14,7 +15,7 @@ using MyGeotabAPIAdapter.Logging;
 using MyGeotabAPIAdapter.Models;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System.Data;
 using System.Diagnostics;
 using System.Reflection;
@@ -31,9 +32,10 @@ namespace GeotabDIGAdapter.Services
         string DefaultErrorMessagePrefix { get => $"{CurrentClassName} process caught an exception"; }
 
         // Polly-related items:
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         readonly IDIGAdapterConfiguration adapterConfiguration;
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames;
         readonly IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment;
         readonly IBackgroundServiceAwaiter<TelemetryDataService> awaiter;
@@ -96,6 +98,10 @@ namespace GeotabDIGAdapter.Services
 
         readonly Logger logger = LogManager.GetCurrentClassLogger();
 
+        // Whether the iteration is skipping its work because the DIG API's last login gave up, so that the skip is logged
+        // once each time that state begins rather than on every iteration.
+        bool isSkippingForLoginFailure;
+
         const int MaxRecordsPerDIGAPICall = 5000;
         const int StaleThresholdMinutes = 30;
         const int ExecutionThrottleEngagingRecordCount = 1;
@@ -115,6 +121,7 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         public TelemetryDataService(
             IDIGAdapterConfiguration adapterConfiguration,
+            IAdapterStopTokens adapterStopTokens,
             IDIGAdapterDatabaseObjectNames digAdapterDatabaseObjectNames,
             IAdapterEnvironment<DbGdaOServiceTracking> adapterEnvironment,
             IBackgroundServiceAwaiter<TelemetryDataService> awaiter,
@@ -173,6 +180,7 @@ namespace GeotabDIGAdapter.Services
             IDbGdaQVinRecordDbGdaQVinRecordFailEntityMapper dbGdaQVinRecordDbGdaQVinRecordFailEntityMapper)
         {
             this.adapterConfiguration = adapterConfiguration;
+            this.adapterStopTokens = adapterStopTokens;
             this.digAdapterDatabaseObjectNames = digAdapterDatabaseObjectNames;
             this.adapterEnvironment = adapterEnvironment;
             this.awaiter = awaiter;
@@ -259,20 +267,24 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // The adapter's shared stop signal ends this service's waits and retries as soon as the adapter begins to stop,
+            // whichever service the host stops first (see IAdapterStopTokens). Everything below uses the linked token.
+            using var stopTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, adapterStopTokens.Stopping);
+            var stopToken = stopTokenSource.Token;
             var delayTimeSpan = TimeSpan.FromSeconds(adapterConfiguration.TelemetryDataServiceIntervalSeconds);
 
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stopToken.IsCancellationRequested)
             {
-                await PrepareForExecutionAsync(stoppingToken);
+                await PrepareForExecutionAsync(stopToken);
 
                 try
                 {
-                    var result = await ExecuteIterationBusinessLogicAsync(stoppingToken);
+                    var result = await ExecuteIterationBusinessLogicAsync(stopToken);
 
                     if (result.ShouldThrottle(ExecutionThrottleEngagingRecordCount))
                     {
                         await awaiter.WaitForConfiguredIntervalAsync(
-                            delayTimeSpan, DelayIntervalType.Wait, stoppingToken);
+                            delayTimeSpan, DelayIntervalType.Wait, stopToken);
                     }
                 }
                 catch (OperationCanceledException)
@@ -302,6 +314,23 @@ namespace GeotabDIGAdapter.Services
         {
             MethodBase? methodBase = MethodBase.GetCurrentMethod();
             logger.Trace($"Started iteration of {methodBase?.ReflectedType?.Name}.{methodBase?.Name}");
+
+            // While the DIG API's last login has given up, nothing is claimed and no DIG API call is made: each would
+            // fail at once, and a claim would only use up one of each record's claim attempts. The service tracking record is
+            // still updated, so that the services that check this one's heartbeat don't stop too, and the loop then waits its
+            // configured interval as it does when there is nothing to do. The Orchestrator logs in again at the pace of the
+            // login back-off, and clears the state when a login succeeds.
+            if (stateMachine.IsStateReasonActive(StateReason.DIGLoginFailed))
+            {
+                if (!isSkippingForLoginFailure)
+                {
+                    isSkippingForLoginFailure = true;
+                    logger.Warn($"{CurrentClassName} is skipping its work: the DIG API login failed. See the Orchestrator's Error for what to fix. Queued records stay in their queues and are posted once a login succeeds.");
+                }
+                await UpdateServiceTrackingRecordAsync(0, 0, 0, stoppingToken);
+                return new BatchProcessingResult { TotalCount = 0, SuccessCount = 0, FailureCount = 0 };
+            }
+            isSkippingForLoginFailure = false;
 
             var iterationStopwatch = Stopwatch.StartNew();
             int totalCount = 0;
@@ -412,7 +441,7 @@ namespace GeotabDIGAdapter.Services
             {
                 // No valid records to post, but update tracking to show the service is operating
                 // (totalCount and failureCount may be non-zero from ImmediateFailure records)
-                await UpdateServiceTrackingRecordAsync(totalCount, 0, failureCount);
+                await UpdateServiceTrackingRecordAsync(totalCount, 0, failureCount, stoppingToken);
 
                 iterationStopwatch.Stop();
                 logger.Debug($"No telemetry records to process. Iteration completed in {iterationStopwatch.ElapsedMilliseconds}ms.");
@@ -433,12 +462,62 @@ namespace GeotabDIGAdapter.Services
             // Note: allDigRecords and validContexts are synchronized (same count, same order)
             for (int i = 0; i < allDigRecords.Count; i += MaxRecordsPerDIGAPICall)
             {
+                // Between posts, the service pauses for database maintenance if it is in progress, as it does between
+                // iterations: otherwise an iteration with many batches would hold maintenance up for as long as its posts
+                // took. The remaining batches' records stay claimed meanwhile. A stop, before or during the pause, ends the
+                // iteration here, before another post: checked first too, so that a stop that came while the last batch's answer
+                // was recorded doesn't enter the pause only to leave it at once.
+                if (i > 0)
+                {
+                    stoppingToken.ThrowIfCancellationRequested();
+                    await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stoppingToken);
+                    stoppingToken.ThrowIfCancellationRequested();
+                }
+
                 var batchRecords = allDigRecords.Skip(i).Take(MaxRecordsPerDIGAPICall).ToList();
                 var batchContexts = validContexts.Skip(i).Take(MaxRecordsPerDIGAPICall).ToList();
 
                 totalCount += batchRecords.Count;
 
-                var postResult = await digAPIHelper.PostRecordsAsync(batchRecords, adapterConfiguration.TimeoutSecondsForDIGTasks);
+                // A stop ends the post's waits and any further attempt at once; a request already on the wire gets until
+                // the grace period ends, because DIG may already be taking the records.
+                // A stop signalled before the call means no request is sent: nothing to warn about then.
+                var stopSignalledBeforePost = stoppingToken.IsCancellationRequested;
+                PostRecordsResult postResult;
+                // What DIG answered for this batch, once it has: declared per batch, so that a stop during a later batch's
+                // post can't record an earlier batch's answer for it.
+                PostRecordsResult? returnedResult = null;
+                try
+                {
+                    // Through the awaiter, so that the service counts as paused for database maintenance while the DIG API
+                    // helper retries a failing post, which can go on for a long time. If it did, it is held after DIG answers
+                    // until maintenance ends, and only then records the answer. An exception is passed on at once: nothing is
+                    // written for it in this iteration, and the loop pauses at its maintenance wait before any write.
+                    postResult = await awaiter.WaitForDIGCallAsync(async () =>
+                    {
+                        returnedResult = await digAPIHelper.PostRecordsAsync(batchRecords, stoppingToken, adapterStopTokens.Grace);
+                        if (returnedResult.IsSuccess && awaiter.ServiceIsPausedForDatabaseMaintenance)
+                        {
+                            // Said now, in case the adapter ends before maintenance does.
+                            var acceptedRecordTypeCounts = batchContexts.GroupBy(context => context.RecordType).ToDictionary(group => group.Key, group => group.Count());
+                            logger.Info($"DIG accepted {batchRecords.Count} record(s) {BuildRecordTypeBreakdownString(acceptedRecordTypeCounts)} (TrackingId: {returnedResult.TrackingId}) during database maintenance. They are deleted from their queues once maintenance ends.");
+                        }
+                        return returnedResult;
+                    }, stoppingToken, holdAfterFailure: false);
+                }
+                catch (OperationCanceledException) when (returnedResult != null)
+                {
+                    // DIG answered, and a stop ended the hold for maintenance that followed. The answer is recorded below
+                    // within the grace period, as after any post that returned: otherwise records DIG accepted would be
+                    // posted again once their claim is old enough.
+                    postResult = returnedResult;
+                }
+                catch (OperationCanceledException) when (adapterStopTokens.Grace.IsCancellationRequested && !stopSignalledBeforePost)
+                {
+                    var batchRecordTypeCounts = batchContexts.GroupBy(context => context.RecordType).ToDictionary(group => group.Key, group => group.Count());
+                    logger.Warn($"A post of {batchRecords.Count} record(s) {BuildRecordTypeBreakdownString(batchRecordTypeCounts)} to the DIG API was still in progress when the stop's grace period ended, and was cancelled. DIG may already have received them. They stay in their queues and are posted again once their claim is {StaleThresholdMinutes} minutes old, so DIG may receive them twice.");
+                    throw;
+                }
 
                 // Track API latency
                 totalApiLatencyMs += postResult.ElapsedMilliseconds;
@@ -449,22 +528,32 @@ namespace GeotabDIGAdapter.Services
                     logger.Debug($"Successfully posted {batchRecords.Count} record(s) to DIG API. TrackingId: {postResult.TrackingId}, Latency: {postResult.ElapsedMilliseconds}ms");
                     successCount += batchRecords.Count;
 
-                    // Delete successfully processed records from queue tables
-                    await PersistSuccessfulRecordsAsync(batchContexts, stoppingToken);
+                    // Delete successfully processed records from queue tables. DIG has taken them, so a stop lets this write finish
+                    // within the grace period: otherwise they would be posted again.
+                    try
+                    {
+                        await PersistSuccessfulRecordsAsync(batchContexts, adapterStopTokens.Grace);
+                    }
+                    catch (OperationCanceledException) when (adapterStopTokens.Grace.IsCancellationRequested)
+                    {
+                        logger.Warn($"DIG accepted {batchRecords.Count} record(s) (TrackingId: {postResult.TrackingId}), but the stop's grace period ended before they could be deleted from their queues. They are posted again once their claim is {StaleThresholdMinutes} minutes old, so DIG may receive them twice.");
+                        throw;
+                    }
                 }
                 else
                 {
                     logger.Warn($"Failed to post {batchRecords.Count} record(s) to DIG API: {postResult.ErrorMessage} (Latency: {postResult.ElapsedMilliseconds}ms)");
                     failureCount += batchRecords.Count;
 
-                    // Move failed records to fail tables
+                    // Move failed records to fail tables. The post returned, so a stop lets this write finish within the grace
+                    // period, as for a successful post.
                     var failureReason = $"[Source: {postResult.ErrorSource}] {postResult.ErrorMessage}";
-                    await PersistFailedRecordsAsync(batchContexts, failureReason, stoppingToken);
+                    await PersistFailedRecordsAsync(batchContexts, failureReason, adapterStopTokens.Grace);
                 }
             }
 
             // Update DbGdaOServiceTracking with batch metrics
-            await UpdateServiceTrackingRecordAsync(totalCount, successCount, failureCount);
+            await UpdateServiceTrackingRecordAsync(totalCount, successCount, failureCount, stoppingToken);
 
             iterationStopwatch.Stop();
             var avgLatencyMs = apiCallCount > 0 ? totalApiLatencyMs / apiCallCount : 0;
@@ -927,7 +1016,7 @@ namespace GeotabDIGAdapter.Services
 
                 foreach (var idChunk in claimGroup.Select(context => context.QueueRecordId).Chunk(ReleaseHeldRecordsChunkSize))
                 {
-                    await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                    await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                     {
                         using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                         using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -943,13 +1032,19 @@ namespace GeotabDIGAdapter.Services
                             await repo.ExecuteAsync(sql, new object[] { parameters }, cancellationTokenSource);
                             await adapterUOW.CommitAsync();
                         }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            // The adapter is stopping: not a failure to log.
+                            await adapterUOW.RollBackAsync();
+                            throw;
+                        }
                         catch (Exception ex)
                         {
                             exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                             await adapterUOW.RollBackAsync();
                             throw;
                         }
-                    }, new Context());
+                    }, new Context(), cancellationToken);
                 }
             }
         }
@@ -961,7 +1056,7 @@ namespace GeotabDIGAdapter.Services
         /// </summary>
         async Task<IEnumerable<T>> GetBatchFromQueueAsync<T>(string storedProcedureName, CancellationToken cancellationToken) where T : class
         {
-            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 var repo = new BaseRepository<T>(adapterContext);
@@ -975,7 +1070,7 @@ namespace GeotabDIGAdapter.Services
                 };
 
                 return await repo.QueryAsync(sql, parameters, cancellationTokenSource, true, adapterContext);
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         void HandleAdapterDatabaseConnectionException(AdapterDatabaseConnectionException ex)
@@ -999,6 +1094,7 @@ namespace GeotabDIGAdapter.Services
         /// <summary>
         /// Persists successfully processed records by deleting them from queue tables.
         /// </summary>
+        /// <param name="cancellationToken">Ends the write and its retries. After a post that returned, the caller passes the grace token (see <see cref="IAdapterStopTokens.Grace"/>), so that a stop doesn't cut the write short.</param>
         async Task PersistSuccessfulRecordsAsync(List<QueueRecordProcessingContext> contexts, CancellationToken cancellationToken)
         {
             // Group by record type and persist
@@ -1027,7 +1123,7 @@ namespace GeotabDIGAdapter.Services
             foreach (var r in obdiiFaultRecords) r.DatabaseWriteOperationType = Common.DatabaseWriteOperationType.Delete;
             foreach (var r in vinRecords) r.DatabaseWriteOperationType = Common.DatabaseWriteOperationType.Delete;
 
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1048,18 +1144,25 @@ namespace GeotabDIGAdapter.Services
 
                     await adapterUOW.CommitAsync();
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>
         /// Persists failed records by moving them to fail tables and deleting from queue tables.
         /// </summary>
+        /// <param name="cancellationToken">Ends the write and its retries. After a post that returned, the caller passes the grace token (see <see cref="IAdapterStopTokens.Grace"/>), so that a stop doesn't cut the write short.</param>
         async Task PersistFailedRecordsAsync(List<QueueRecordProcessingContext> contexts, string failureReason, CancellationToken cancellationToken)
         {
             // Create fail records and mark queue records for deletion
@@ -1162,7 +1265,7 @@ namespace GeotabDIGAdapter.Services
                 }
             }
 
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1197,13 +1300,19 @@ namespace GeotabDIGAdapter.Services
 
                     await adapterUOW.CommitAsync();
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The adapter is stopping: not a failure to log.
+                    await adapterUOW.RollBackAsync();
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>
@@ -1281,9 +1390,10 @@ namespace GeotabDIGAdapter.Services
         /// <param name="totalCount">The total number of records processed in the batch.</param>
         /// <param name="successCount">The number of successfully processed records.</param>
         /// <param name="failureCount">The number of failed records.</param>
-        async Task UpdateServiceTrackingRecordAsync(int totalCount, int successCount, int failureCount)
+        /// <param name="cancellationToken">Ends the write's retries.</param>
+        async Task UpdateServiceTrackingRecordAsync(int totalCount, int successCount, int failureCount, CancellationToken cancellationToken)
         {
-            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase);
                 try
@@ -1299,7 +1409,7 @@ namespace GeotabDIGAdapter.Services
                     await adapterUOW.RollBackAsync();
                     throw;
                 }
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
 
         /// <summary>

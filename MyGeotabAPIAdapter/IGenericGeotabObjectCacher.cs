@@ -41,7 +41,7 @@ namespace MyGeotabAPIAdapter
         ConcurrentDictionary<Id, T> GeotabObjectCache { get; }
 
         /// <summary>
-        /// A subset of items in the <see cref="GeotabObjectCache"/> that have been added or updated in the last cache update. This is intended to be used for incremental updates to the database.
+        /// A subset of items in the <see cref="GeotabObjectCache"/> that have been added or updated in the last cache update: one per Id, the latest version that update cached. When updates before an update (not a refresh) failed part-way, it also holds the objects they cached, which the feed has moved past. While an update or refresh is in progress, and after one fails part-way until the next one completes, it is empty. This is intended to be used for incremental updates to the database.
         /// </summary>
         IEnumerable<T> GeotabObjectsChangedInLastUpdate { get; }
 
@@ -108,6 +108,13 @@ namespace MyGeotabAPIAdapter
         /// <param name="useGetFeed">Sets the <see cref="UseGetFeed"/> property value.</param>
         /// <returns></returns>
         Task InitializeAsync(CancellationTokenSource cancellationTokenSource, DateTime cacheIntervalDailyReferenceStartTimeUTC, int cacheUpdateIntervalMinutes, int cacheRefreshIntervalMinutes, int feedResultsLimit = DefaultFeedResultsLimit, bool useGetFeed = true);
+
+        /// <summary>
+        /// Indicates whether the Geotab <see cref="Entity"/> with the <paramref name="id"/> was deliberately left out of the <see cref="GeotabObjectCache"/> when MyGeotab last returned it. Currently, only <see cref="Geotab.Checkmate.ObjectModel.Exceptions.Rule"/>s of the <see cref="Geotab.Checkmate.ObjectModel.Exceptions.ExceptionRuleBaseType.ZoneStop"/> type are left out, and only when zone stops are not being tracked. Unlike the <see cref="GeotabObjectCache"/>, this is not cleared when the cache is refreshed.
+        /// </summary>
+        /// <param name="id">The Id of the Geotab <see cref="Entity"/>.</param>
+        /// <returns></returns>
+        bool IsExcludedFromCache(Id id);
 
         /// <summary>
         /// Indicates whether the current <see cref="IGenericGeotabObjectCacher<T>"/> is in the process of being updated.

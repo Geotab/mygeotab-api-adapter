@@ -5,7 +5,7 @@ using MyGeotabAPIAdapter.Database.Models;
 using MyGeotabAPIAdapter.DeviceLookup;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 
 namespace GeotabDIGAdapter.Services
 {
@@ -18,7 +18,7 @@ namespace GeotabDIGAdapter.Services
 
         readonly IDIGAdapterConfiguration adapterConfiguration;
         readonly IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext;
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
         readonly Logger logger = StaticLogger;
 
         /// <summary>
@@ -63,7 +63,7 @@ namespace GeotabDIGAdapter.Services
         /// <returns>The source's contribution to the composed device lookup.</returns>
         protected override async Task<DeviceLookupContribution> QueryContributionAsync(CancellationToken cancellationToken)
         {
-            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+            return await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
             {
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 var repo = new BaseRepository<DbGdaDeviceSubscription>(adapterContext);
@@ -104,7 +104,7 @@ namespace GeotabDIGAdapter.Services
                     Entries = entries,
                     UnauthorizedThirdPartyIds = unauthorizedThirdPartyIds
                 };
-            }, new Context());
+            }, new Context(), cancellationToken);
         }
     }
 }

@@ -12,7 +12,7 @@ using MyGeotabAPIAdapter.Logging;
 using MyGeotabAPIAdapter.MyGeotabAPI;
 using NLog;
 using Polly;
-using Polly.Retry;
+using Polly.Wrap;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -31,9 +31,10 @@ namespace MyGeotabAPIAdapter.Services
 
         // Polly-related items:
         const int MaxRetries = 10;
-        readonly AsyncRetryPolicy asyncRetryPolicyForDatabaseTransactions;
+        readonly AsyncPolicyWrap asyncRetryPolicyForDatabaseTransactions;
 
         readonly IAdapterConfiguration adapterConfiguration;
+        readonly IAdapterStopTokens adapterStopTokens;
         readonly IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment;
         readonly IBackgroundServiceAwaiter<ZoneTypeProcessor2> awaiter;
         readonly IBaseRepository<DbStgZoneType2> dbStgZoneType2Repo;
@@ -48,12 +49,16 @@ namespace MyGeotabAPIAdapter.Services
 
         readonly Logger logger = LogManager.GetCurrentClassLogger();
         readonly IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext;
+        readonly IGcapBatchManifestRecorder gcapBatchManifestRecorder;
+        readonly IGcapWriterStatusReporter gcapWriterStatusReporter;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ZoneTypeProcessor2"/> class.
         /// </summary>
-        public ZoneTypeProcessor2(IAdapterConfiguration adapterConfiguration, IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment, IBackgroundServiceAwaiter<ZoneTypeProcessor2> awaiter, IExceptionHelper exceptionHelper, IGenericGenericDbObjectCache<DbZoneType2, AdapterGenericDbObjectCache<DbZoneType2>> dbZoneType2ObjectCache, IGenericEntityPersister<DbStgZoneType2> dbStgZoneType2EntityPersister, IGeotabZoneTypeDbStgZoneType2ObjectMapper geotabZoneTypeDbStgZoneType2ObjectMapper, IMyGeotabAPIHelper myGeotabAPIHelper, IServiceTracker<DbOServiceTracking2> serviceTracker, IStateMachine2<DbMyGeotabVersionInfo2> stateMachine, IGenericGeotabObjectCacher<ZoneType> zoneTypeGeotabObjectCacher, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext)
+        public ZoneTypeProcessor2(IAdapterConfiguration adapterConfiguration, IAdapterEnvironment<DbOServiceTracking2> adapterEnvironment, IBackgroundServiceAwaiter<ZoneTypeProcessor2> awaiter, IExceptionHelper exceptionHelper, IGenericGenericDbObjectCache<DbZoneType2, AdapterGenericDbObjectCache<DbZoneType2>> dbZoneType2ObjectCache, IGenericEntityPersister<DbStgZoneType2> dbStgZoneType2EntityPersister, IGeotabZoneTypeDbStgZoneType2ObjectMapper geotabZoneTypeDbStgZoneType2ObjectMapper, IMyGeotabAPIHelper myGeotabAPIHelper, IServiceTracker<DbOServiceTracking2> serviceTracker, IStateMachine2<DbMyGeotabVersionInfo2> stateMachine, IGenericGeotabObjectCacher<ZoneType> zoneTypeGeotabObjectCacher, IGenericDatabaseUnitOfWorkContext<AdapterDatabaseUnitOfWorkContext> adapterContext, IGcapBatchManifestRecorder gcapBatchManifestRecorder, IGcapWriterStatusReporter gcapWriterStatusReporter, IAdapterStopTokens adapterStopTokens)
         {
+            ArgumentNullException.ThrowIfNull(adapterStopTokens);
+            this.adapterStopTokens = adapterStopTokens;
             this.adapterConfiguration = adapterConfiguration;
             this.adapterEnvironment = adapterEnvironment;
             this.awaiter = awaiter;
@@ -69,6 +74,8 @@ namespace MyGeotabAPIAdapter.Services
             dbStgZoneType2Repo = new BaseRepository<DbStgZoneType2>(adapterContext);
 
             this.adapterContext = adapterContext;
+            this.gcapBatchManifestRecorder = gcapBatchManifestRecorder;
+            this.gcapWriterStatusReporter = gcapWriterStatusReporter;
             logger.Debug($"{nameof(AdapterDatabaseUnitOfWorkContext)} [Id: {adapterContext.Id}] associated with {CurrentClassName}.");
 
             // Setup a database transaction retry policy.
@@ -82,6 +89,13 @@ namespace MyGeotabAPIAdapter.Services
         /// <returns></returns>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // The adapter's shared stop signal ends this service's waits and retries as soon as the adapter begins to stop,
+            // whichever service the host stops first (see IAdapterStopTokens). The linked token goes to the waits, the loop and
+            // the retry policies only: a database command already running keeps its own token and is left to finish. A stop's
+            // cancellation passes the catches in the policies' actions unlogged and is rethrown below as itself, not as a failure.
+            using var stopTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, adapterStopTokens.Stopping);
+            var stopToken = stopTokenSource.Token;
+
             const string MergeFunctionSQL_Postgres = @"SELECT public.""spMerge_stg_ZoneTypes2""(@SetEntityStatusDeletedForMissingZoneTypes::boolean);";
             const string MergeProcedureSQL_SQLServer = @"EXEC [dbo].[spMerge_stg_ZoneTypes2] @SetEntityStatusDeletedForMissingZoneTypes = @SetEntityStatusDeletedForMissingZoneTypes;";
             const string TruncateStagingTableSQL_Postgres = @"TRUNCATE TABLE public.""stg_ZoneTypes2"";";
@@ -90,16 +104,19 @@ namespace MyGeotabAPIAdapter.Services
             MethodBase methodBase = MethodBase.GetCurrentMethod();
             var delayTimeSpan = TimeSpan.FromMinutes(adapterConfiguration.ZoneTypeCacheUpdateIntervalMinutes);
 
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stopToken.IsCancellationRequested)
             {
                 // Wait if necessary.
                 var prerequisiteServices = new List<AdapterService> 
                 { 
                     AdapterService.DatabaseMaintenanceService2 
                 };
-                await awaiter.WaitForPrerequisiteServicesIfNeededAsync(prerequisiteServices, stoppingToken);
-                await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stoppingToken);
-                await awaiter.WaitForConnectivityRestorationIfNeededAsync(stoppingToken);
+                await awaiter.WaitForPrerequisiteServicesIfNeededAsync(prerequisiteServices, stopToken);
+                await awaiter.WaitForDatabaseMaintenanceCompletionIfNeededAsync(stopToken);
+                await awaiter.WaitForConnectivityRestorationIfNeededAsync(stopToken);
+
+                // The awaiter's waits return at a stop without throwing: start no iteration after one.
+                stopToken.ThrowIfCancellationRequested();
 
                 try
                 {
@@ -107,7 +124,7 @@ namespace MyGeotabAPIAdapter.Services
 
                     using (var cancellationTokenSource = new CancellationTokenSource())
                     {
-                        await InitializeOrUpdateCachesAsync(cancellationTokenSource);
+                        await InitializeOrUpdateCachesAsync(cancellationTokenSource, stopToken);
 
                         var dbStgZoneType2sToPersist = new List<DbStgZoneType2>();
 
@@ -121,7 +138,7 @@ namespace MyGeotabAPIAdapter.Services
                                 dbStgZoneType2sToPersist.Add(newdbStgZoneType2);
                             }
 
-                            stoppingToken.ThrowIfCancellationRequested();
+                            stopToken.ThrowIfCancellationRequested();
                         }
                         else
                         {
@@ -131,7 +148,7 @@ namespace MyGeotabAPIAdapter.Services
                         // Persist changes to database. Step 1: Persist the DbStgZoneType2 entities.
                         if (dbStgZoneType2sToPersist.Count != 0)
                         {
-                            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                            await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                             {
                                 using (var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase))
                                 {
@@ -152,18 +169,18 @@ namespace MyGeotabAPIAdapter.Services
                                         // Commit transactions:
                                         await adapterUOW.CommitAsync();
                                     }
-                                    catch (Exception ex)
+                                    catch (Exception ex) when (!AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
                                     {
                                         exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                                         await adapterUOW.RollBackAsync();
                                         throw;
                                     }
                                 }
-                            }, new Context());
+                            }, new Context(), stopToken);
                         }
 
                         // Persist changes to database. Step 2: Merge the DbStgZoneType2 entities into the DbZoneType2 table and update the DbOServiceTracking table.
-                        await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
+                        await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async (pollyContext, _) =>
                         {
                             using (var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase))
                             {
@@ -190,8 +207,23 @@ namespace MyGeotabAPIAdapter.Services
                                             _ => throw new Exception($"The provider type '{adapterContext.ProviderType}' is not supported.")
                                         };
 
+                                        // Cloud Analytics Publisher batch manifest: a refresh marks the rows missing from it deleted and stamps them with the database's clock, so with the switch on, its
+                                        // entry needs that clock as the merge starts.
+                                        DateTime? manifestRefreshStartedDbUtc = null;
+                                        if (adapterConfiguration.EnableBatchManifest == true && setEntityStatusDeletedForMissingZoneTypes)
+                                        {
+                                            manifestRefreshStartedDbUtc = await gcapBatchManifestRecorder.ReadDatabaseUtcNowAsync(adapterContext);
+                                        }
+
                                         // Execute the merge procedure.
                                         await dbStgZoneType2Repo.ExecuteAsync(sql, parameters, cancellationTokenSource);
+
+                                        // Cloud Analytics Publisher batch manifest: with the switch on, the merge is recorded in this unit of work, on the connection that runs it.
+                                        if (adapterConfiguration.EnableBatchManifest == true)
+                                        {
+                                            var manifestStamps = GcapTimeRange.Of(dbStgZoneType2sToPersist, entity => entity.RecordLastChangedUtc).Value;
+                                            await gcapBatchManifestRecorder.RecordMergeAsync(adapterContext, GcapManifestEntry.ForReference(GcapStreamCatalog.GetByTableName("ZoneTypes2"), dbStgZoneType2sToPersist.Count, manifestStamps.Min, manifestStamps.Max, manifestRefreshStartedDbUtc));
+                                        }
                                     }
 
                                     // DbOServiceTracking:
@@ -200,14 +232,14 @@ namespace MyGeotabAPIAdapter.Services
                                     // Commit transactions:
                                     await adapterUOW.CommitAsync();
                                 }
-                                catch (Exception ex)
+                                catch (Exception ex) when (!AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
                                 {
                                     exceptionHelper.LogException(ex, NLogLogLevelName.Error, DefaultErrorMessagePrefix);
                                     await adapterUOW.RollBackAsync();
                                     throw;
                                 }
                             }
-                        }, new Context());
+                        }, new Context(), stopToken);
 
                         // If there were any changes, force the DbZoneType2 cache to be updated so that the changes are immediately available to other consumers.
                         if (dbStgZoneType2sToPersist.Count != 0)
@@ -217,6 +249,12 @@ namespace MyGeotabAPIAdapter.Services
                     }
 
                     logger.Trace($"Completed iteration of {methodBase.ReflectedType.Name}.{methodBase.Name}");
+                }
+                catch (OperationCanceledException ex) when (AdapterStopTokens.IsStop(ex, stopToken, adapterStopTokens))
+                {
+                    // The adapter is stopping: not a failure, so the cancellation is rethrown as itself and the service ends cancelled.
+                    logger.Warn($"{CurrentClassName} process cancelled.");
+                    throw;
                 }
                 catch (OperationCanceledException)
                 {
@@ -242,7 +280,7 @@ namespace MyGeotabAPIAdapter.Services
                 }
 
                 // Add a delay equivalent to the configured interval.
-                await awaiter.WaitForConfiguredIntervalAsync(delayTimeSpan, DelayIntervalType.Update, stoppingToken);
+                await awaiter.WaitForConfiguredIntervalAsync(delayTimeSpan, DelayIntervalType.Update, stopToken);
             }
         }
 
@@ -250,27 +288,23 @@ namespace MyGeotabAPIAdapter.Services
         /// Initializes and/or updates any caches used by this class.
         /// </summary>
         /// <returns></returns>
-        async Task InitializeOrUpdateCachesAsync(CancellationTokenSource cancellationTokenSource)
+        async Task InitializeOrUpdateCachesAsync(CancellationTokenSource cancellationTokenSource, CancellationToken stopToken)
         {
-            var dbObjectCacheInitializationAndUpdateTasks = new List<Task>();
+            // Update the in-memory cache of database objects that correspond with Geotab objects. Awaited first, on its own: the service can count as paused for database maintenance during the call to MyGeotab below, so no read from the adapter database may still be running then.
+            if (dbZoneType2ObjectCache.IsInitialized == false)
+            {
+                await dbZoneType2ObjectCache.InitializeAsync(Databases.AdapterDatabase);
+            }
 
-            // Update the in-memory cache of Geotab objects obtained via API from the MyGeotab database.
+            // Update the in-memory cache of Geotab objects obtained via API from the MyGeotab database. Through the awaiter: while a long call goes on (the MyGeotab API helper's retries, say), the service counts as paused for database maintenance, and if it did, it stays paused until maintenance ends.
             if (zoneTypeGeotabObjectCacher.IsInitialized == false)
             {
-                dbObjectCacheInitializationAndUpdateTasks.Add(zoneTypeGeotabObjectCacher.InitializeAsync(cancellationTokenSource, adapterConfiguration.ZoneTypeCacheIntervalDailyReferenceStartTimeUTC, adapterConfiguration.ZoneTypeCacheUpdateIntervalMinutes, adapterConfiguration.ZoneTypeCacheRefreshIntervalMinutes, myGeotabAPIHelper.GetFeedResultLimitDefault, false));
+                await awaiter.WaitForMyGeotabCallAsync(() => zoneTypeGeotabObjectCacher.InitializeAsync(cancellationTokenSource, adapterConfiguration.ZoneTypeCacheIntervalDailyReferenceStartTimeUTC, adapterConfiguration.ZoneTypeCacheUpdateIntervalMinutes, adapterConfiguration.ZoneTypeCacheRefreshIntervalMinutes, myGeotabAPIHelper.GetFeedResultLimitDefault, false), stopToken);
             }
             else
             {
-                dbObjectCacheInitializationAndUpdateTasks.Add(zoneTypeGeotabObjectCacher.UpdateGeotabObjectCacheAsync(cancellationTokenSource));
+                await awaiter.WaitForMyGeotabCallAsync(() => zoneTypeGeotabObjectCacher.UpdateGeotabObjectCacheAsync(cancellationTokenSource), stopToken);
             }
-
-            // Update the in-memory cache of database objects that correspond with Geotab objects.
-            if (dbZoneType2ObjectCache.IsInitialized == false)
-            {
-                dbObjectCacheInitializationAndUpdateTasks.Add(dbZoneType2ObjectCache.InitializeAsync(Databases.AdapterDatabase));
-            }
-
-            await Task.WhenAll(dbObjectCacheInitializationAndUpdateTasks);
         }
 
         /// <summary>
@@ -282,6 +316,14 @@ namespace MyGeotabAPIAdapter.Services
         {
             var dbOserviceTrackings = await serviceTracker.GetDbOServiceTrackingListAsync();
             adapterEnvironment.ValidateAdapterEnvironment(dbOserviceTrackings, AdapterService.ZoneTypeProcessor2, adapterConfiguration.DisableMachineNameValidation);
+
+            // Cloud Analytics Publisher batch manifest: with the switch on, this service checks for a tracking write that no copy of the adapter announced, and records its writer
+            // status, before the tracking refresh below, which announces itself.
+            if (adapterConfiguration.EnableBatchManifest == true)
+            {
+                await gcapWriterStatusReporter.RecordServiceStartAsync(AdapterService.ZoneTypeProcessor2, adapterConfiguration.EnableZoneTypeCache);
+            }
+
             await asyncRetryPolicyForDatabaseTransactions.ExecuteAsync(async pollyContext =>
             {
                 using (var adapterUOW = adapterContext.CreateUnitOfWork(Databases.AdapterDatabase))

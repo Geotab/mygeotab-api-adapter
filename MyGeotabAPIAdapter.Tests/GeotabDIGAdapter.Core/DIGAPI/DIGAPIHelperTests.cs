@@ -97,8 +97,8 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
             using var httpClient = new HttpClient(handler);
             var helper = new DIGAPIHelper(new DIGExceptionHelper(), rateLimiter: null, httpClient: httpClient);
 
-            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass");
-            var result = await helper.PostRecordsAsync(new List<object> { new { placeholder = "record" } });
+            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass", cancellationToken: TestContext.Current.CancellationToken);
+            var result = await helper.PostRecordsAsync(new List<object> { new { placeholder = "record" } }, cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.Equal(1, handler.RefreshCount);   // exactly one refresh attempt -- no infinite loop
             Assert.Equal(2, handler.AuthCount);      // initial authentication + full re-login escalation
@@ -297,8 +297,8 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
             using var httpClient = new HttpClient(handler);
             var helper = new DIGAPIHelper(new DIGExceptionHelper(), rateLimiter: null, httpClient: httpClient);
 
-            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass");
-            var result = await helper.PostRecordsAsync(new List<object> { new { placeholder = "record" } });
+            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass", cancellationToken: TestContext.Current.CancellationToken);
+            var result = await helper.PostRecordsAsync(new List<object> { new { placeholder = "record" } }, cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.Equal(2, handler.RecordsCount);   // the failed attempt was retried rather than abandoned
             Assert.True(result.IsSuccess);           // ...and the records were delivered
@@ -324,8 +324,8 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
             using var httpClient = new HttpClient(handler);
             var helper = new DIGAPIHelper(new DIGExceptionHelper(), rateLimiter: null, httpClient: httpClient);
 
-            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass");
-            var result = await helper.PostRecordsAsync(new List<object> { new { placeholder = "record" } });
+            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass", cancellationToken: TestContext.Current.CancellationToken);
+            var result = await helper.PostRecordsAsync(new List<object> { new { placeholder = "record" } }, cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.True(
                 handler.RefreshCount + handler.AuthCount > 1,
@@ -350,7 +350,7 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
             using var httpClient = new HttpClient(handler);
             var helper = new DIGAPIHelper(new DIGExceptionHelper(), rateLimiter: null, httpClient: httpClient);
 
-            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass");
+            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass", cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.Equal(2, handler.AuthCount);   // the application error was retried rather than ending authentication
             Assert.True(helper.DIGAPIIsAuthenticated);
@@ -373,12 +373,78 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
             using var httpClient = new HttpClient(handler);
             var helper = new DIGAPIHelper(new DIGExceptionHelper(), rateLimiter: null, httpClient: httpClient);
 
-            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass");
-            var result = await helper.PostRecordsAsync(new List<object> { new { placeholder = "record" } });
+            await helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass", cancellationToken: TestContext.Current.CancellationToken);
+            var result = await helper.PostRecordsAsync(new List<object> { new { placeholder = "record" } }, cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.Equal(2, handler.RefreshCount);   // the refresh was retried...
             Assert.Equal(1, handler.AuthCount);      // ...rather than escalated to a full re-login
             Assert.True(result.IsSuccess);
+        }
+
+        // ---- Cancellation (the adapter stopping) ----
+
+        [Fact(Timeout = 30000)]
+        public async Task AuthenticationCancelledWhileRetrying_ThrowsOperationCanceled_AndStopsRetrying()
+        {
+            // The login retry allows an effectively unlimited number of attempts, so only the caller's token can end it
+            // when the adapter stops. The cancellation must come out as itself, not wrapped as a loss of connectivity.
+            using var handler = new UnreachableDigHandler(blockUntilCancelled: false);
+            using var httpClient = new HttpClient(handler);
+            var helper = new DIGAPIHelper(new DIGExceptionHelper(), rateLimiter: null, httpClient: httpClient);
+            using var cancellationTokenSource = new CancellationTokenSource();
+
+            var authentication = helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass", cancellationToken: cancellationTokenSource.Token);
+            await handler.FirstAttempt.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            await cancellationTokenSource.CancelAsync();
+
+            var exception = await Record.ExceptionAsync(() => authentication.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.IsAssignableFrom<OperationCanceledException>(exception);
+            Assert.False(helper.DIGAPIIsAuthenticated);
+
+            // Cancelled, not abandoned to retry on its own: the retry's first wait is 1 second.
+            int attemptsAtCancellation = handler.AttemptCount;
+            await Task.Delay(TimeSpan.FromSeconds(1.5), TestContext.Current.CancellationToken);
+            Assert.Equal(attemptsAtCancellation, handler.AttemptCount);
+        }
+
+        [Fact(Timeout = 30000)]
+        public async Task AuthenticationCancelledWhileWaitingForTheRateLimiter_ThrowsOperationCanceled()
+        {
+            // The DIG rate limiter allows a few logins a minute, so early in a login's retry (its fifth attempt, about 30
+            // seconds in) it waits for a permit for up to about half a minute - close to the host's shutdown timeout. The
+            // caller's token must end that wait.
+            using var handler = new UnreachableDigHandler(blockUntilCancelled: false);
+            using var httpClient = new HttpClient(handler);
+            var rateLimiter = new BlockingRateLimiter();
+            var helper = new DIGAPIHelper(new DIGExceptionHelper(), rateLimiter: rateLimiter, httpClient: httpClient);
+            using var cancellationTokenSource = new CancellationTokenSource();
+
+            var authentication = helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass", cancellationToken: cancellationTokenSource.Token);
+            await rateLimiter.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            await cancellationTokenSource.CancelAsync();
+
+            var exception = await Record.ExceptionAsync(() => authentication.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.IsAssignableFrom<OperationCanceledException>(exception);
+            Assert.Equal(0, handler.AttemptCount);   // the wait for a permit was what ended
+        }
+
+        [Fact(Timeout = 30000)]
+        public async Task AuthenticationCancelledDuringARequest_EndsTheRequest()
+        {
+            // A DIG host that accepts the connection and never answers holds a request until HttpClient's own timeout
+            // (100 seconds by default). The caller's token must reach the request itself.
+            using var handler = new UnreachableDigHandler(blockUntilCancelled: true);
+            using var httpClient = new HttpClient(handler);
+            var helper = new DIGAPIHelper(new DIGExceptionHelper(), rateLimiter: null, httpClient: httpClient);
+            using var cancellationTokenSource = new CancellationTokenSource();
+
+            var authentication = helper.AuthenticateDIGAPIAsync("https://dig.test.local", "user", "pass", cancellationToken: cancellationTokenSource.Token);
+            await handler.FirstAttempt.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            await cancellationTokenSource.CancelAsync();
+
+            var exception = await Record.ExceptionAsync(() => authentication.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.IsAssignableFrom<OperationCanceledException>(exception);
+            Assert.Equal(1, handler.AttemptCount);
         }
 
         static string LongLivedAuthJson()
@@ -504,6 +570,59 @@ namespace MyGeotabAPIAdapter.Tests.GeotabDIGAdapter.Core.DIGAPI
 
             static HttpResponseMessage Body(HttpStatusCode status, string body, string mediaType) =>
                 new(status) { Content = new StringContent(body, Encoding.UTF8, mediaType) };
+        }
+
+        /// <summary>
+        /// Test double for the DIG rate limiter that never grants a permit: <c>WaitForPermitAsync</c> waits until its token
+        /// is cancelled.
+        /// </summary>
+        sealed class BlockingRateLimiter : IDIGAPIRateLimiter
+        {
+            public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public DIGAPIRateLimiterStatistics GetStatistics() => throw new NotSupportedException();
+
+            public DIGAPIRateLimiterMethodStatistics GetStatistics(string methodName) => throw new NotSupportedException();
+
+            public void RecordRateLimitResponse(string methodName) { }
+
+            public void RecordRateLimitResponse(string methodName, int retryAfterSeconds) { }
+
+            public async Task WaitForPermitAsync(string methodName, CancellationToken cancellationToken = default)
+            {
+                Waiting.TrySetResult();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+        }
+
+        /// <summary>
+        /// Test double for a DIG API that can't be reached: each request either fails at once as an unresolvable host
+        /// does (which the retry policy retries), or, with <c>blockUntilCancelled</c>, waits until its token is cancelled.
+        /// </summary>
+        sealed class UnreachableDigHandler : HttpMessageHandler
+        {
+            readonly bool blockUntilCancelled;
+            int attemptCount;
+
+            public UnreachableDigHandler(bool blockUntilCancelled)
+            {
+                this.blockUntilCancelled = blockUntilCancelled;
+            }
+
+            public int AttemptCount => Volatile.Read(ref attemptCount);
+
+            public TaskCompletionSource FirstAttempt { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref attemptCount);
+                FirstAttempt.TrySetResult();
+                if (blockUntilCancelled)
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+                throw new HttpRequestException("No such host is known. (dig.test.local:443)");
+            }
         }
 
         /// <summary>

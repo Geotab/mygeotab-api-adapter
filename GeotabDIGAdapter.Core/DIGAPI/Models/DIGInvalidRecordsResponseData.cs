@@ -11,25 +11,25 @@ namespace MyGeotabAPIAdapter.DIGAPI.Models
         /// The cursor value to use for the next request to retrieve additional records. Null if no more records are available.
         /// </summary>
         [JsonPropertyName("NextResultKey")]
-        public int? NextResultKey { get; set; }
+        public long? NextResultKey { get; set; }
 
         /// <summary>
         /// The cursor value used for the current request.
         /// </summary>
         [JsonPropertyName("CurrentResultKey")]
-        public int? CurrentResultKey { get; set; }
+        public long? CurrentResultKey { get; set; }
 
         /// <summary>
         /// The total number of invalid records available.
         /// </summary>
         [JsonPropertyName("TotalNumberOfInvalidRecords")]
-        public int TotalNumberOfInvalidRecords { get; set; }
+        public long TotalNumberOfInvalidRecords { get; set; }
 
         /// <summary>
         /// The number of invalid records returned in this response.
         /// </summary>
         [JsonPropertyName("CurrentNumberOfInvalidRecords")]
-        public int CurrentNumberOfInvalidRecords { get; set; }
+        public long CurrentNumberOfInvalidRecords { get; set; }
 
         /// <summary>
         /// The list of invalid records returned in this response.

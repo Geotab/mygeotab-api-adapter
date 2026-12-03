@@ -11,9 +11,9 @@ namespace MyGeotabAPIAdapter.Tests
 {
     /// <summary>
     /// Unit tests asserting that the Geotab DIG Adapter's Level 1 and Level 2 maintenance thresholds agree between the two
-    /// places they live: the <c>WHERE</c> clauses and column expressions of the two maintenance views, read out of the four
-    /// shipped schema scripts, and the constants in <see cref="DigMaintenanceThresholds"/> that the service compares the
-    /// views' rows against.
+    /// places they live: the <c>WHERE</c> clauses and column expressions of the two maintenance views, read out of the shipped
+    /// schema scripts - each provider's cumulative script, and the last definition of each view along its upgrade scripts -
+    /// and the constants in <see cref="DigMaintenanceThresholds"/> that the service compares the views' rows against.
     /// <para>
     /// A disagreement between them does not fail at runtime. The view offers a candidate the service declines, or the service
     /// waits for one the view never offers, and the maintenance simply never happens - which is why this is a test rather
@@ -47,7 +47,8 @@ namespace MyGeotabAPIAdapter.Tests
             double PgDeadTupleRatio,
             long PgDeadTuplesCount,
             double PgAnalyzeRatio,
-            double PgBloatRatio);
+            double PgBloatRatio,
+            double PgMeasureCutoffRatio);
 
         static readonly Thresholds Shipped = new(
             DigMaintenanceThresholds.MSSQL_UpdateStatisticsThreshold_ModsSinceLastStatsUpdateCount,
@@ -59,7 +60,8 @@ namespace MyGeotabAPIAdapter.Tests
             DigMaintenanceThresholds.PG_VacuumThreshold_DeadTupleRatio,
             DigMaintenanceThresholds.PG_VacuumThreshold_DeadTuplesCount,
             DigMaintenanceThresholds.PG_AnalyzeThreshold_ModsSinceLastAnalyzeRatio,
-            DigMaintenanceThresholds.PG_ReindexThreshold_BloatRatio);
+            DigMaintenanceThresholds.PG_ReindexThreshold_BloatRatio,
+            DigMaintenanceThresholds.PG_Level2MeasureCutoff_BloatRatio);
 
         /// <summary>
         /// The four view bodies of one install path.
@@ -88,13 +90,33 @@ namespace MyGeotabAPIAdapter.Tests
         }
 
         /// <summary>
+        /// The PostgreSQL CREATE VIEW (or CREATE OR REPLACE VIEW) statements for a view in a script, each from its first line
+        /// to its terminating semicolon, with CREATE OR REPLACE VIEW read as CREATE VIEW, so that a view an upgrade script
+        /// replaces compares equal to the same view created by the cumulative script.
+        /// </summary>
+        static List<string> FindPgViews(string script, string viewName) =>
+            Regex.Matches(script, @"CREATE (OR REPLACE )?VIEW gda\.""" + Regex.Escape(viewName) + @""" AS\s.*?;", RegexOptions.Singleline)
+                .Select(match => Regex.Replace(match.Value, @"^CREATE OR REPLACE VIEW ", "CREATE VIEW "))
+                .ToList();
+
+        /// <summary>
+        /// The SQL Server CREATE VIEW (or CREATE OR ALTER VIEW) batches for a view in a script, each from its first line to the
+        /// GO that ends it, with CREATE OR ALTER VIEW read as CREATE VIEW, so that a view an upgrade script alters compares
+        /// equal to the same view created by the cumulative script.
+        /// </summary>
+        static List<string> FindMssqlViews(string script, string viewName) =>
+            Regex.Matches(script, @"CREATE (OR ALTER )?VIEW \[gda\]\.\[" + Regex.Escape(viewName) + @"\]\s.*?(?=^GO\s*$)", RegexOptions.Singleline | RegexOptions.Multiline)
+                .Select(match => Regex.Replace(match.Value, @"^CREATE OR ALTER VIEW ", "CREATE VIEW "))
+                .ToList();
+
+        /// <summary>
         /// A PostgreSQL CREATE VIEW statement, from its first line to its terminating semicolon.
         /// </summary>
         static string ExtractPgView(string script, string viewName)
         {
-            var matches = Regex.Matches(script, @"CREATE VIEW gda\.""" + Regex.Escape(viewName) + @""" AS\s.*?;", RegexOptions.Singleline);
+            var matches = FindPgViews(script, viewName);
             Assert.True(matches.Count == 1, $"Expected exactly one CREATE VIEW for gda.\"{viewName}\", found {matches.Count}.");
-            return matches[0].Value;
+            return matches[0];
         }
 
         /// <summary>
@@ -102,27 +124,76 @@ namespace MyGeotabAPIAdapter.Tests
         /// </summary>
         static string ExtractMssqlView(string script, string viewName)
         {
-            var matches = Regex.Matches(script, @"CREATE VIEW \[gda\]\.\[" + Regex.Escape(viewName) + @"\]\s.*?(?=^GO\s*$)", RegexOptions.Singleline | RegexOptions.Multiline);
+            var matches = FindMssqlViews(script, viewName);
             Assert.True(matches.Count == 1, $"Expected exactly one CREATE VIEW for [gda].[{viewName}], found {matches.Count}.");
-            return matches[0].Value;
+            return matches[0];
+        }
+
+        /// <summary>
+        /// The upgrade scripts of one provider in the order they are run: a four-part version segment after the prefix, not
+        /// the initial schema script, ordered by version. Never the cumulative script.
+        /// </summary>
+        static List<string> UpgradeChain(string provider, string prefix)
+        {
+            var folder = Path.Combine(RepositoryRoot(), "GeotabDIGAdapter", "Scripts", provider, "v2");
+            var rule = new Regex(@"^" + prefix + @"_[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+_.*\.sql$", RegexOptions.IgnoreCase);
+            return Directory.GetFiles(folder)
+                .Select(path => Path.GetFileName(path))
+                .Where(name => rule.IsMatch(name) && name.EndsWith("_InitialSchemaCreation.sql", StringComparison.Ordinal) == false)
+                .OrderBy(name => Version.Parse(name.Split('_')[1]))
+                .ToList();
+        }
+
+        /// <summary>
+        /// A view as the upgrade path leaves it: its definition in the last script along the upgrade chain that defines it.
+        /// Each script may define the view at most once, and at least one along the chain must.
+        /// </summary>
+        static string LastAlongUpgradeChain(string provider, string prefix, Func<string, string, List<string>> find, string viewName)
+        {
+            string last = null;
+            foreach (var fileName in UpgradeChain(provider, prefix))
+            {
+                var matches = find(ReadScript(provider, fileName), viewName);
+                Assert.True(matches.Count <= 1, $"Expected at most one definition of {viewName} in {fileName}, found {matches.Count}.");
+                if (matches.Count == 1)
+                {
+                    last = matches[0];
+                }
+            }
+            Assert.True(last != null, $"No {prefix} upgrade script defines {viewName}.");
+            return last;
         }
 
         static Views ReadViews(string installPath)
         {
-            var (pgScript, mssqlScript) = installPath switch
+            switch (installPath)
             {
-                "cumulative" => (ReadScript("PostgreSQL", "PG_CumulativeSchemaCreation.sql"), ReadScript("SQLServer", "MSSQL_CumulativeSchemaCreation.sql")),
-                "upgrade" => (ReadScript("PostgreSQL", "PG_5.2.0.0_OemSubscriptionMode.sql"), ReadScript("SQLServer", "MSSQL_5.2.0.0_OemSubscriptionMode.sql")),
-                _ => throw new ArgumentException(installPath)
-            };
-            return new Views(
-                ExtractPgView(pgScript, PgLevel1View),
-                ExtractPgView(pgScript, PgLevel2View),
-                ExtractMssqlView(mssqlScript, PgLevel1View),
-                ExtractMssqlView(mssqlScript, PgLevel2View));
+                case "cumulative":
+                    var pgScript = ReadScript("PostgreSQL", "PG_CumulativeSchemaCreation.sql");
+                    var mssqlScript = ReadScript("SQLServer", "MSSQL_CumulativeSchemaCreation.sql");
+                    return new Views(
+                        ExtractPgView(pgScript, PgLevel1View),
+                        ExtractPgView(pgScript, PgLevel2View),
+                        ExtractMssqlView(mssqlScript, PgLevel1View),
+                        ExtractMssqlView(mssqlScript, PgLevel2View));
+                case "upgrade":
+                    return new Views(
+                        LastAlongUpgradeChain("PostgreSQL", "PG", FindPgViews, PgLevel1View),
+                        LastAlongUpgradeChain("PostgreSQL", "PG", FindPgViews, PgLevel2View),
+                        LastAlongUpgradeChain("SQLServer", "MSSQL", FindMssqlViews, PgLevel1View),
+                        LastAlongUpgradeChain("SQLServer", "MSSQL", FindMssqlViews, PgLevel2View));
+                default:
+                    throw new ArgumentException(installPath);
+            }
         }
 
         static string Normalize(string sql) => Regex.Replace(sql, @"\s+", " ");
+
+        /// <summary>
+        /// Removes the -- comments, line by line. Only on text that still has its line breaks: on normalized text a comment
+        /// would swallow everything after it.
+        /// </summary>
+        static string StripComments(string sql) => Regex.Replace(sql, @"--[^\n]*", "");
 
         /// <summary>
         /// The scale a view column is expressed on, read from the expression that defines it: 100 for a percentage, where
@@ -194,15 +265,40 @@ namespace MyGeotabAPIAdapter.Tests
             var pgModsSinceAnalyze = ColumnExpression(problems, "PostgreSQL Level 1 PctModsSinceLastAnalyze", pg1, @"AS ""ModsSinceLastAnalyze"", (.*?) AS ""PctModsSinceLastAnalyze""");
             ExpectInScale(problems, "PostgreSQL Level 1 analyze ratio against PctModsSinceLastAnalyze", t.PgAnalyzeRatio, ScaleOf(pgModsSinceAnalyze));
 
-            // PostgreSQL Level 2: no threshold in the view at all - both live only in the adapter - so a threshold added to
-            // the view would hide candidates from the adapter's own.
+            // PostgreSQL Level 2: the view filters its rows only by schema, access method and validity - both reindex
+            // thresholds live only in the adapter - so a filter on bloat or size added to the rows it returns would hide
+            // candidates from the adapter's own. Its one threshold decides only which indexes it measures with pgstattuple:
+            // the cutoff, which must agree with its constant and be at or below the reindex threshold, so that every index
+            // over that threshold is measured.
             var pg2 = Normalize(views.PgLevel2);
-            if (Regex.IsMatch(pg2, @"(bloat_ratio|IndexBloatRatio|index_size_bytes|total_size|IndexSize)""?\s*>=?\s*[0-9]"))
+            // The whole body, its -- comments removed: two WHEREs, the index list's restriction to the valid gda indexes of
+            // the B-tree access method (exactly that predicate, nothing more) and the lookup of the last
+            // successful Level 2 run in the maintenance log, which ends its CTE (an aggregate without GROUP BY, so one row
+            // whatever the log holds, cross joined to every index), and no HAVING, LIMIT, OFFSET or FETCH. A filter written
+            // as a join condition would pass this; the release-verification suite (PG_DigLevel2Tests.sql) checks that the
+            // view returns one row for every valid gda B-tree index.
+            var pg2Code = Normalize(StripComments(views.PgLevel2));
+            var pg2Wheres = Regex.Matches(pg2Code, @"\bWHERE\b", RegexOptions.IgnoreCase).Count;
+            var pg2LogLookups = Regex.Matches(pg2Code, @"\bFROM gda\.""DigMaintenanceLogs"" l WHERE l\.""MaintenanceTypeId"" = ([0-9]+) AND l\.""Success"" \), estimates AS \(");
+            if (pg2Wheres != 2
+                || Regex.IsMatch(pg2Code, @"\bWHERE i\.schemaname = 'gda' AND am\.amname = 'btree' AND x\.indisvalid \)") == false
+                || pg2LogLookups.Count != 1
+                || Regex.IsMatch(pg2Code, @"\b(HAVING|LIMIT|OFFSET|FETCH)\b", RegexOptions.IgnoreCase))
             {
-                problems.Add("PostgreSQL Level 2: the view filters on bloat or index size. Those thresholds live only in the adapter; a filter in the view silently hides the candidates between the two.");
+                problems.Add($"PostgreSQL Level 2: the view filters on bloat or index size, or filters its rows at all: expected exactly two WHEREs, WHERE i.schemaname = 'gda' AND am.amname = 'btree' AND x.indisvalid and the Level 2 log lookup FROM gda.\"DigMaintenanceLogs\" l WHERE l.\"MaintenanceTypeId\" = {DigMaintenanceType.Level2.Id} AND l.\"Success\" ending its CTE, and no HAVING, LIMIT, OFFSET or FETCH; found {pg2Wheres} WHERE and {pg2LogLookups.Count} such log lookup. Those thresholds live only in the adapter; a filter in the view silently hides the candidates between the two.");
             }
-            var pgBloat = ColumnExpression(problems, "PostgreSQL Level 2 bloat_ratio", pg2, @"AS index_size_bytes, (.*?) AS bloat_ratio");
+            else if (int.Parse(pg2LogLookups[0].Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) != DigMaintenanceType.Level2.Id)
+            {
+                problems.Add($"PostgreSQL Level 2 maintenance log lookup: the view reads the runs of MaintenanceTypeId {pg2LogLookups[0].Groups[1].Value}, but DigMaintenanceType.Level2 is {DigMaintenanceType.Level2.Id}, so its weekly turn counts from the wrong runs.");
+            }
+            ExpectLiteral(problems, "PostgreSQL Level 2 measuring cutoff", pg2, @"max_bloat_ratio > ([0-9.]+)", t.PgMeasureCutoffRatio);
+            var pgBloat = ColumnExpression(problems, "PostgreSQL Level 2 measured bloat ratio", pg2, @"WHEN r\.measured THEN \( SELECT (.*?) FROM gda\.""fnDigIndexSpaceStats""");
             ExpectInScale(problems, "PostgreSQL Level 2 bloat ratio against IndexBloatRatio", t.PgBloatRatio, ScaleOf(pgBloat));
+            ExpectInScale(problems, "PostgreSQL Level 2 measuring cutoff against IndexBloatRatio", t.PgMeasureCutoffRatio, ScaleOf(pgBloat));
+            if (t.PgMeasureCutoffRatio > t.PgBloatRatio)
+            {
+                problems.Add($"PostgreSQL Level 2: the measuring cutoff ({t.PgMeasureCutoffRatio}) is above the reindex threshold ({t.PgBloatRatio}), so an index whose estimate lies between them is never measured, and never rebuilt, however bloated it is.");
+            }
 
             // SQL Server Level 1: a count in the view, and a percentage the adapter compares against.
             var ms1 = Normalize(views.MssqlLevel1);
@@ -263,6 +359,19 @@ namespace MyGeotabAPIAdapter.Tests
             new object[] { "PgLevel1", "OR s.n_dead_tup > 1000)", "OR s.n_dead_tup > 5000)", "dead-tuple count" },
             new object[] { "PgLevel1", "(s.n_dead_tup::numeric / NULLIF(s.n_live_tup, 0)::numeric) AS \"PctDeadTuples\"", "(s.n_dead_tup::numeric / NULLIF(s.n_live_tup, 0)::numeric * 100) AS \"PctDeadTuples\"", "against PctDeadTuples" },
             new object[] { "PgLevel2", "FROM orderedrows;", "FROM orderedrows WHERE \"IndexBloatRatio\" > 0.5;", "filters on bloat" },
+            new object[] { "PgLevel2", "FROM measurements m ORDER BY", "FROM measurements m WHERE m.index_size_bytes > 8192 ORDER BY", "filters on bloat" },
+            new object[] { "PgLevel2", "FROM estimates e ), measurements AS (", "FROM estimates e WHERE e.index_size_bytes > 1048576 ), measurements AS (", "filters on bloat" },
+            new object[] { "PgLevel2", "FROM orderedrows;", "FROM orderedrows OFFSET 5;", "filters on bloat" },
+            // A size filter added beside the index list's schema, access-method and validity filters.
+            new object[] { "PgLevel2", "AND x.indisvalid ), key_stats AS (", "AND x.indisvalid AND pg_catalog.pg_relation_size(i.indexrelid) > 8192 ), key_stats AS (", "filters on bloat" },
+            // A filter added to the log lookup, a GROUP BY that would leave it no row (and the view none) on an empty log,
+            // a third WHERE, and the lookup reading another maintenance type's runs.
+            new object[] { "PgLevel2", "WHERE l.\"MaintenanceTypeId\" = 2 AND l.\"Success\" )", "WHERE l.\"MaintenanceTypeId\" = 2 AND l.\"Success\" AND l.\"EndTimeUtc\" IS NOT NULL )", "filters on bloat" },
+            new object[] { "PgLevel2", "WHERE l.\"MaintenanceTypeId\" = 2 AND l.\"Success\" )", "WHERE l.\"MaintenanceTypeId\" = 2 AND l.\"Success\" GROUP BY l.\"MaintenanceTypeId\" )", "filters on bloat" },
+            new object[] { "PgLevel2", "FROM free_bytes fb CROSS JOIN last_level2_run lr )", "FROM free_bytes fb CROSS JOIN last_level2_run lr WHERE fb.index_size_bytes > 0 )", "filters on bloat" },
+            new object[] { "PgLevel2", "WHERE l.\"MaintenanceTypeId\" = 2 AND", "WHERE l.\"MaintenanceTypeId\" = 1 AND", "maintenance log lookup" },
+            new object[] { "PgLevel2", "e.max_bloat_ratio > 0.25)", "e.max_bloat_ratio > 0.2)", "measuring cutoff" },
+            new object[] { "PgLevel2", "NULLIF(st.\"TableLength\", 0)::double precision FROM", "NULLIF(st.\"TableLength\", 0)::double precision * 100 FROM", "against IndexBloatRatio" },
             new object[] { "MssqlLevel1", "WHERE ModsSinceLastStatsUpdate > 1000;", "WHERE ModsSinceLastStatsUpdate > 2000;", "modification count" },
             new object[] { "MssqlLevel1", "/ RecordCount) * 100", "/ RecordCount)", "against PctModsSinceLastStatsUpdate" },
             new object[] { "MssqlLevel2", "WHERE FragmentationPct > 10", "WHERE FragmentationPct > 15", "reorganize threshold" },
@@ -277,7 +386,9 @@ namespace MyGeotabAPIAdapter.Tests
             var shipped = ReadViews("cumulative");
             string Perturb(string body)
             {
-                var normalized = Normalize(body);
+                // Comments go first, while the line breaks are there (FindDisagreements strips them too, and on
+                // normalized text a comment would swallow the rest of the view).
+                var normalized = Normalize(StripComments(body));
                 Assert.True(normalized.Contains(original), $"The perturbation's anchor '{original}' is not in the {view} view, so it would test nothing.");
                 return normalized.Replace(original, replacement);
             }
@@ -304,6 +415,8 @@ namespace MyGeotabAPIAdapter.Tests
             new object[] { Shipped with { PgAnalyzeRatio = 0.2 }, "analyze ratio" },
             new object[] { Shipped with { PgDeadTuplesCount = 999 }, "dead-tuple count" },
             new object[] { Shipped with { PgBloatRatio = 30 }, "bloat ratio" },
+            new object[] { Shipped with { PgMeasureCutoffRatio = 0.2 }, "measuring cutoff" },
+            new object[] { Shipped with { PgMeasureCutoffRatio = 0.35 }, "above the reindex threshold" },
             new object[] { Shipped with { MssqlStatsModsCount = 500 }, "modification count" },
             new object[] { Shipped with { MssqlReorganizePct = 12 }, "reorganize threshold" },
             new object[] { Shipped with { MssqlRebuildPartitionPct = 35 }, "rebuild threshold" },
@@ -317,6 +430,34 @@ namespace MyGeotabAPIAdapter.Tests
             var problems = FindDisagreements(ReadViews("cumulative"), perturbed);
 
             Assert.Contains(problems, problem => problem.Contains(expectedProblem));
+        }
+
+        [Fact]
+        public void ACommentInsideTheLevel2View_ChangesNothing()
+        {
+            // A comment line anywhere in the view's body, even one naming a WHERE or a LIMIT, is not a filter.
+            var shipped = ReadViews("cumulative");
+            const string anchor = "), key_stats AS (";
+            Assert.True(shipped.PgLevel2.Contains(anchor), "The anchor is not in the PgLevel2 view, so this would test nothing.");
+            var commented = shipped with { PgLevel2 = shipped.PgLevel2.Replace(anchor, "-- a note: WHERE nothing, LIMIT none\n" + anchor) };
+
+            Assert.Empty(FindDisagreements(commented, Shipped));
+        }
+
+        [Fact]
+        public void AMeasuringCutoffAboveTheReindexThreshold_IsReported_EvenWhereTheViewAndConstantAgree()
+        {
+            // The view's cutoff and its constant both raised to 0.35, above the reindex threshold of 0.3: they agree, and an
+            // index whose estimate lay between 0.3 and 0.35 would be neither measured nor rebuilt.
+            var shipped = ReadViews("cumulative");
+            var normalized = Normalize(StripComments(shipped.PgLevel2));
+            Assert.True(normalized.Contains("e.max_bloat_ratio > 0.25)"), "The cutoff's anchor is not in the PgLevel2 view, so this would test nothing.");
+            var perturbed = shipped with { PgLevel2 = normalized.Replace("e.max_bloat_ratio > 0.25)", "e.max_bloat_ratio > 0.35)") };
+
+            var problems = FindDisagreements(perturbed, Shipped with { PgMeasureCutoffRatio = 0.35 });
+
+            var problem = Assert.Single(problems);
+            Assert.Contains("above the reindex threshold", problem);
         }
 
         [Fact]

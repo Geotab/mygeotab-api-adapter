@@ -1,14 +1,14 @@
+using MyGeotabAPIAdapter.Exceptions;
 using MyGeotabAPIAdapter.Logging;
 using NLog;
 using Polly;
 using Polly.Retry;
-using Polly.Timeout;
 using Polly.Wrap;
 
 namespace MyGeotabAPIAdapter.DIGAPI
 {
     /// <summary>
-    /// A helper class for enhancing application resiliency through the provision of policies that can provide for things such as setting timeouts and retries when executing DIG API calls.
+    /// A helper class for enhancing application resiliency through the provision of policies that retry DIG API calls. The policies do not limit the duration of an attempt: each attempt is bounded by the request's own time limit (the HTTP client's timeout), and a retry has the same limit.
     /// </summary>
     public static class DIGAPIResilienceHelper
     {
@@ -17,7 +17,6 @@ namespace MyGeotabAPIAdapter.DIGAPI
         // Known DIG API connectivity-related exception detail constants.
         public const string DIGConnectionExceptionMessage_HttpRequestException = "HttpRequestException";
         public const string DIGConnectionExceptionMessage_ServiceUnavailable = "Service is unavailable";
-        public const string DIGTimeoutExceptionMessage_OperationTimedOut = "The operation has timed out.";
 
         // Status-code exception message constants. THE BRACKETS ARE LOAD-BEARING and must match
         // the form DIGAPIHelper throws; changing one without the other silently stops a policy
@@ -63,8 +62,25 @@ namespace MyGeotabAPIAdapter.DIGAPI
         public const string DIGBadRequestExceptionMessage = "[400]";
         public const string DIGPayloadTooLargeExceptionMessage = "[413]";
 
-        // Non-retryable deserialization error type name (should not be retried — response is malformed).
+        // Non-retryable deserialization error type name (should not be retried — the response is malformed). For the two
+        // data calls it means a successful response labelled JSON that won't parse: any other successful response that is not
+        // the DIG API's answer (one not labelled JSON, or JSON that parses without what the call asked for) gets a plain
+        // exception from DIGAPIHelper, which the general retry policy retries. The login
+        // and the token refresh still parse any successful body, so for them it also means a body that isn't JSON at all.
         static readonly Type JsonExceptionType = typeof(System.Text.Json.JsonException);
+
+        /// <summary>
+        /// Indicates whether an exception is a <see cref="System.Text.Json.JsonException"/>: a response that won't parse,
+        /// which no policy retries. Every policy checks the type before it reads the message, because a JsonException's
+        /// message carries the JSON path, which is built from the response body: an array index such as <c>[401]</c>, or a
+        /// property name such as <c>rate limit</c>, must not start a re-login, a rate-limit back-off or any other retry.
+        /// </summary>
+        static bool IsMalformedJsonResponse(Exception exception) => JsonExceptionType.IsAssignableFrom(exception.GetType());
+
+        // A DIGLoginFailedException is excluded from EVERY policy below, by its type. It means the helper has no usable login
+        // and is waiting for the Orchestrator's next one: retrying the call would only repeat it, and its token-expiry
+        // handling would start another login. The exclusion is by type rather than by message because the policies match
+        // message text with Contains, and the exception's inner failure may carry upstream text such as "rate limit".
 
         /// <summary>
         /// The maximum allowed number of retries for each DIG API call.
@@ -81,63 +97,47 @@ namespace MyGeotabAPIAdapter.DIGAPI
         /// </summary>
         public static int MaxRateLimitRetries { get => 1000000; }
 
-        /// <summary>
-        /// The maximum allowed timeout in seconds for each DIG API call.
-        /// </summary>
-        public static int MaxTimeoutSeconds { get => 3600; } // 1 hour
-
-        /// <summary>
-        /// The minimum allowed timeout in seconds for each DIG API call.
-        /// </summary>
-        public static int MinTimeoutSeconds { get => 10; }
-
         // Polly context variable names:
-        public static string PollyContextKeyIsExceptionTimeoutRelated { get => "IsExceptionTimeoutRelated"; }
-        public static string PollyContextKeyRetryAttemptNumber { get => "RetryAttemptNumber"; }
-        public static string PollyContextKeyRetryAttemptTimeoutTimeSpan { get => "RetryAttemptTimeoutTimeSpan"; }
+        public static string PollyContextKeyCallTimeoutTimeSpan { get => "CallTimeoutTimeSpan"; }
         public static string PollyContextKeyMethodName { get => "MethodName"; }
+        public static string PollyContextKeyCancellationToken { get => "CancellationToken"; }
 
         /// <summary>
-        /// Creates an <see cref="AsyncPolicyWrap"/> that includes rate limiting, token expiry handling, retry, and timeout policies for DIG API calls.
+        /// Creates an <see cref="AsyncPolicyWrap"/> that includes rate limiting, token expiry handling and retry policies for DIG API calls. The policies do not limit the duration of an attempt: each attempt is bounded by the request's own time limit, and a retry has the same limit. Execute each call with a <see cref="Context"/> created by <see cref="CreateContextForDIGAPICall(string, TimeSpan, CancellationToken)"/>.
         /// </summary>
         /// <typeparam name="TException">The type of <see cref="Exception"/> to be handled by the policy.</typeparam>
-        /// <param name="configuredTimeoutSeconds">The initial timeout in seconds for the first retry attempt.</param>
         /// <param name="exceptionHelper">The <see cref="DIGExceptionHelper"/> to be used for logging.</param>
         /// <param name="logger">The logger to be used for logging.</param>
-        /// <param name="reauthenticateAsync">The async function to call for re-authentication when token expires.</param>
+        /// <param name="reauthenticateAsync">The async function to call for re-authentication when token expires. It is passed the <see cref="CancellationToken"/> that the call's <see cref="Context"/> carries (see <see cref="CreateContextWithMethodName(string, CancellationToken)"/>), or <see cref="CancellationToken.None"/> if it carries none.</param>
         /// <param name="rateLimiter">The rate limiter to use for proactive rate limiting.</param>
         /// <returns>An <see cref="AsyncPolicyWrap"/> with rate limiting and token expiry handling.</returns>
         public static AsyncPolicyWrap CreateAsyncPolicyWrapForDIGAPICallsWithReauthentication<TException>(
-            int configuredTimeoutSeconds,
             DIGExceptionHelper exceptionHelper,
             Logger logger,
-            Func<Task> reauthenticateAsync,
+            Func<CancellationToken, Task> reauthenticateAsync,
             IDIGAPIRateLimiter? rateLimiter = null) where TException : Exception
         {
             var asyncRateLimitRetryPolicy = CreateAsyncRetryPolicyForRateLimiting<TException>(exceptionHelper, logger, rateLimiter);
             var asyncTokenExpiryRetryPolicy = CreateAsyncRetryPolicyForTokenExpiry<TException>(exceptionHelper, logger, reauthenticateAsync);
-            var asyncRetryPolicyForTimedOut = CreateAsyncRetryPolicyForDIGAPICallsTimedOut<TException>(exceptionHelper, logger);
+            var asyncRetryPolicyForServiceUnavailable = CreateAsyncRetryPolicyForDIGAPICallsServiceUnavailable<TException>(exceptionHelper, logger);
             var asyncRetryPolicyForNonTimedOut = CreateAsyncRetryPolicyForDIGAPICallsNotTimedOut<TException>(exceptionHelper, logger);
-            var asyncTimeoutPolicy = CreateAsyncTimeoutPolicyForDIGAPICalls(configuredTimeoutSeconds);
 
             // Rate limit policy is outermost so it can handle 429s and wait before any retry.
-            return Policy.WrapAsync(asyncRateLimitRetryPolicy, asyncTokenExpiryRetryPolicy, asyncRetryPolicyForTimedOut, asyncRetryPolicyForNonTimedOut, asyncTimeoutPolicy);
+            return Policy.WrapAsync(asyncRateLimitRetryPolicy, asyncTokenExpiryRetryPolicy, asyncRetryPolicyForServiceUnavailable, asyncRetryPolicyForNonTimedOut);
         }
 
         /// <summary>
-        /// Creates an <see cref="AsyncPolicyWrap"/> that includes retry and timeout policies for DIG API calls (without re-authentication).
+        /// Creates an <see cref="AsyncPolicyWrap"/> that includes retry policies for DIG API calls (without re-authentication). As for <see cref="CreateAsyncPolicyWrapForDIGAPICallsWithReauthentication{TException}"/>, each attempt is bounded by the request's own time limit, and each call is executed with a <see cref="Context"/> created by <see cref="CreateContextForDIGAPICall(string, TimeSpan, CancellationToken)"/>.
         /// </summary>
         /// <typeparam name="TException">The type of <see cref="Exception"/> to be handled by the policy.</typeparam>
-        /// <param name="configuredTimeoutSeconds">The initial timeout in seconds for the first retry attempt.</param>
         /// <param name="exceptionHelper">The <see cref="DIGExceptionHelper"/> to be used for logging.</param>
         /// <param name="logger">The logger to be used for logging.</param>
         /// <returns></returns>
-        public static AsyncPolicyWrap CreateAsyncPolicyWrapForDIGAPICalls<TException>(int configuredTimeoutSeconds, DIGExceptionHelper exceptionHelper, Logger logger) where TException : Exception
+        public static AsyncPolicyWrap CreateAsyncPolicyWrapForDIGAPICalls<TException>(DIGExceptionHelper exceptionHelper, Logger logger) where TException : Exception
         {
-            var asyncRetryPolicyForTimedOut = CreateAsyncRetryPolicyForDIGAPICallsTimedOut<TException>(exceptionHelper, logger);
+            var asyncRetryPolicyForServiceUnavailable = CreateAsyncRetryPolicyForDIGAPICallsServiceUnavailable<TException>(exceptionHelper, logger);
             var asyncRetryPolicyForNonTimedOut = CreateAsyncRetryPolicyForDIGAPICallsNotTimedOut<TException>(exceptionHelper, logger);
-            var asyncTimeoutPolicy = CreateAsyncTimeoutPolicyForDIGAPICalls(configuredTimeoutSeconds);
-            return Policy.WrapAsync(asyncRetryPolicyForTimedOut, asyncRetryPolicyForNonTimedOut, asyncTimeoutPolicy);
+            return Policy.WrapAsync(asyncRetryPolicyForServiceUnavailable, asyncRetryPolicyForNonTimedOut);
         }
 
         /// <summary>
@@ -150,6 +150,71 @@ namespace MyGeotabAPIAdapter.DIGAPI
             var context = new Context();
             context[PollyContextKeyMethodName] = methodName;
             return context;
+        }
+
+        /// <summary>
+        /// Creates a Polly <see cref="Context"/> with the method name set for rate limiting purposes, and the <paramref name="cancellationToken"/> that a re-authentication run by the token expiry policy is to observe. A retry policy's callback has no token parameter of its own, so the token travels in the context.
+        /// </summary>
+        /// <param name="methodName">The name of the API method being called.</param>
+        /// <param name="cancellationToken">The <see cref="CancellationToken"/> that ends a re-authentication run during the call.</param>
+        /// <returns>A <see cref="Context"/> with the method name and the cancellation token set.</returns>
+        public static Context CreateContextWithMethodName(string methodName, CancellationToken cancellationToken)
+        {
+            var context = CreateContextWithMethodName(methodName);
+            context[PollyContextKeyCancellationToken] = cancellationToken;
+            return context;
+        }
+
+        /// <summary>
+        /// Creates the Polly <see cref="Context"/> for a DIG API call executed through the policies created by <see cref="CreateAsyncPolicyWrapForDIGAPICalls{TException}(DIGExceptionHelper, Logger)"/> or <see cref="CreateAsyncPolicyWrapForDIGAPICallsWithReauthentication{TException}"/>. Besides the method name and the <paramref name="cancellationToken"/> (as <see cref="CreateContextWithMethodName(string, CancellationToken)"/> sets them), the context carries the request's time limit, which the retry policies include in the line they log for each retry. Once the caller has cancelled the call, the retry policies log nothing for it, and the cancellation ends the call.
+        /// </summary>
+        /// <param name="methodName">The name of the API method being called.</param>
+        /// <param name="requestTimeout">The time limit of each of the call's requests: the HTTP client's timeout.</param>
+        /// <param name="cancellationToken">The caller's <see cref="CancellationToken"/> for the call, if any. This must be the caller's own token, not a token linked to a time limit, so that a timed-out attempt is still logged as a retry.</param>
+        /// <returns>A <see cref="Context"/> with the method name, the request's time limit and the caller's cancellation token set.</returns>
+        public static Context CreateContextForDIGAPICall(string methodName, TimeSpan requestTimeout, CancellationToken cancellationToken = default)
+        {
+            var context = CreateContextWithMethodName(methodName, cancellationToken);
+            context[PollyContextKeyCallTimeoutTimeSpan] = requestTimeout;
+            return context;
+        }
+
+        /// <summary>
+        /// Gets the request's time limit, for logging, from a Polly <see cref="Context"/> created by <see cref="CreateContextForDIGAPICall(string, TimeSpan, CancellationToken)"/>. Never throws: a context without it gives "unknown", since an exception thrown from a retry policy's callback would escape the policy and end the call.
+        /// </summary>
+        /// <param name="context">The Polly context.</param>
+        /// <returns>The request's time limit as text ("infinite" if it has none), or "unknown" if not set.</returns>
+        static string GetCallTimeoutTextFromContext(Context context)
+        {
+            if (context != null && context.TryGetValue(PollyContextKeyCallTimeoutTimeSpan, out var callTimeout) && callTimeout is TimeSpan timeSpan)
+            {
+                return timeSpan == Timeout.InfiniteTimeSpan ? "infinite" : timeSpan.ToString();
+            }
+            return "unknown";
+        }
+
+        /// <summary>
+        /// Indicates whether the caller's cancellation token in a Polly <see cref="Context"/> has been cancelled.
+        /// </summary>
+        /// <param name="context">The Polly context.</param>
+        /// <returns><c>true</c> if the caller has cancelled the call; otherwise (including when the context has no token), <c>false</c>.</returns>
+        static bool IsCallCancelledByCaller(Context context)
+        {
+            return GetCancellationTokenFromContext(context).IsCancellationRequested;
+        }
+
+        /// <summary>
+        /// Gets the cancellation token from a Polly context, or <see cref="CancellationToken.None"/> if not set.
+        /// </summary>
+        /// <param name="context">The Polly context.</param>
+        /// <returns>The cancellation token, or <see cref="CancellationToken.None"/> if not set.</returns>
+        static CancellationToken GetCancellationTokenFromContext(Context context)
+        {
+            if (context != null && context.TryGetValue(PollyContextKeyCancellationToken, out var cancellationToken) && cancellationToken is CancellationToken token)
+            {
+                return token;
+            }
+            return CancellationToken.None;
         }
 
         /// <summary>
@@ -176,8 +241,10 @@ namespace MyGeotabAPIAdapter.DIGAPI
         {
             return Policy
                 .Handle<TException>(exception =>
-                    exception.Message.Contains(DIGRateLimitExceptionMessage_TooManyRequests, StringComparison.OrdinalIgnoreCase) ||
-                    exception.Message.Contains(DIGRateLimitExceptionMessage_RateLimitExceeded, StringComparison.OrdinalIgnoreCase))
+                    exception is not DIGLoginFailedException &&
+                    !IsMalformedJsonResponse(exception) &&
+                    (exception.Message.Contains(DIGRateLimitExceptionMessage_TooManyRequests, StringComparison.OrdinalIgnoreCase) ||
+                    exception.Message.Contains(DIGRateLimitExceptionMessage_RateLimitExceeded, StringComparison.OrdinalIgnoreCase)))
                 .WaitAndRetryAsync(
                     retryCount: MaxRateLimitRetries,
                     sleepDurationProvider: (retryAttempt, exception, context) =>
@@ -235,23 +302,22 @@ namespace MyGeotabAPIAdapter.DIGAPI
         }
 
         /// <summary>
-        /// Creates an <see cref="AsyncRetryPolicy"/> for exceptions that are NOT timeout-related.
+        /// Creates an <see cref="AsyncRetryPolicy"/> for every exception except a ServiceUnavailable answer (handled by <see cref="CreateAsyncRetryPolicyForDIGAPICallsServiceUnavailable{TException}(DIGExceptionHelper, Logger)"/>), a token expiry or rejection, a rate limit (429) answer, a non-retryable client error (400, 413), a malformed JSON response (<see cref="System.Text.Json.JsonException"/>) and a login that gave up (<c>DIGLoginFailedException</c>, which no policy retries). This includes timeouts, whichever form they take: the request's time limit (a <see cref="TaskCanceledException"/> or <see cref="OperationCanceledException"/> that the caller did not cause), a <see cref="TimeoutException"/>, and a timeout the DIG API reports. It also includes a successful data-call response that did not come from the DIG API: one whose body is not the DIG API's answer (a proxy's or gateway's page, an empty body, or JSON without a tracking id or invalid record data), except a body labelled JSON that won't parse. A request that times out is retried with the same time limit, so retrying it at once would mostly repeat the same request against a server that is slow or unavailable. A cancellation by the caller is not retried: the wait before the retry observes the caller's token and ends the call with the cancellation.
+        /// A staggered delay is implemented between successive retry attempts: 1 second, then 10 seconds (attempts 2-10), 30 seconds (11-20), 1 minute (21-30), 5 minutes (31-40) and 10 minutes after that.
         /// </summary>
         static AsyncRetryPolicy CreateAsyncRetryPolicyForDIGAPICallsNotTimedOut<TException>(DIGExceptionHelper exceptionHelper, Logger logger) where TException : Exception
         {
             return Policy
                 .Handle<TException>(exception =>
-                    !exception.Message.Contains(DIGTimeoutExceptionMessage_OperationTimedOut)
+                    exception is not DIGLoginFailedException
+                    && !IsMalformedJsonResponse(exception)
                     && !exception.Message.Contains(DIGConnectionExceptionMessage_ServiceUnavailable)
                     && !exception.Message.Contains(DIGTokenExpiredExceptionMessage)
                     && !exception.Message.Contains(DIGTokenInvalidExceptionMessage)
                     && !exception.Message.Contains(DIGRateLimitExceptionMessage_TooManyRequests, StringComparison.OrdinalIgnoreCase)
                     && !exception.Message.Contains(DIGRateLimitExceptionMessage_RateLimitExceeded, StringComparison.OrdinalIgnoreCase)
                     && !exception.Message.Contains(DIGBadRequestExceptionMessage)
-                    && !exception.Message.Contains(DIGPayloadTooLargeExceptionMessage)
-                    && !JsonExceptionType.IsAssignableFrom(exception.GetType())
-                    && exception is not TaskCanceledException
-                    && exception is not OperationCanceledException)
+                    && !exception.Message.Contains(DIGPayloadTooLargeExceptionMessage))
                 .WaitAndRetryAsync(
                     retryCount: MaxRetries,
                     sleepDurationProvider: (retryAttempt) =>
@@ -273,37 +339,41 @@ namespace MyGeotabAPIAdapter.DIGAPI
                     },
                     onRetry: (exception, sleepDuration, attemptNumber, context) =>
                     {
-                        context[PollyContextKeyIsExceptionTimeoutRelated] = false;
+                        // The caller has cancelled the call (for example, the adapter is stopping): log nothing. The wait before the retry then ends the call with the cancellation.
+                        if (IsCallCancelledByCaller(context))
+                        {
+                            return;
+                        }
                         exceptionHelper.LogException(exception, NLogLogLevelName.Warn, DefaultErrorMessagePrefix);
-                        context[PollyContextKeyRetryAttemptNumber] = attemptNumber;
                         var methodName = GetMethodNameFromContext(context);
-                        logger.Warn($"[{methodName}] {nameof(DIGAPIResilienceHelper)} caught exception: '{exception.Message}'. Retrying in {sleepDuration} (attempt {attemptNumber} of {MaxRetries}).");
+                        logger.Warn($"[{methodName}] {nameof(DIGAPIResilienceHelper)} caught exception: '{exception.Message}'. DIG API request timeout was {GetCallTimeoutTextFromContext(context)}. Retrying in {sleepDuration} (attempt {attemptNumber} of {MaxRetries}).");
                     }
                 );
         }
 
         /// <summary>
-        /// Creates an <see cref="AsyncRetryPolicy"/> for exceptions that ARE timeout-related.
+        /// Creates an <see cref="AsyncRetryPolicy"/> for a ServiceUnavailable answer (an exception whose message contains <see cref="DIGConnectionExceptionMessage_ServiceUnavailable"/>). There is a one second delay before each retry attempt. Timeouts are not handled here: they get the staggered delays of <see cref="CreateAsyncRetryPolicyForDIGAPICallsNotTimedOut{TException}(DIGExceptionHelper, Logger)"/>.
         /// </summary>
-        static AsyncRetryPolicy CreateAsyncRetryPolicyForDIGAPICallsTimedOut<TException>(DIGExceptionHelper exceptionHelper, Logger logger) where TException : Exception
+        static AsyncRetryPolicy CreateAsyncRetryPolicyForDIGAPICallsServiceUnavailable<TException>(DIGExceptionHelper exceptionHelper, Logger logger) where TException : Exception
         {
             return Policy
                 .Handle<TException>(exception =>
-                    exception.Message.Contains(DIGTimeoutExceptionMessage_OperationTimedOut))
-                .Or<TException>(exception =>
-                    exception.Message.Contains(DIGConnectionExceptionMessage_ServiceUnavailable))
-                .Or<TaskCanceledException>()
-                .Or<OperationCanceledException>()
+                    exception is not DIGLoginFailedException
+                    && !IsMalformedJsonResponse(exception)
+                    && exception.Message.Contains(DIGConnectionExceptionMessage_ServiceUnavailable))
                 .WaitAndRetryAsync(
                     retryCount: MaxRetries,
                     sleepDurationProvider: (retryAttempt) => TimeSpan.FromSeconds(1),
                     onRetry: (exception, sleepDuration, attemptNumber, context) =>
                     {
-                        context[PollyContextKeyIsExceptionTimeoutRelated] = true;
+                        // The caller has cancelled the call (for example, the adapter is stopping): log nothing. The wait before the retry then ends the call with the cancellation.
+                        if (IsCallCancelledByCaller(context))
+                        {
+                            return;
+                        }
                         exceptionHelper.LogException(exception, NLogLogLevelName.Warn, DefaultErrorMessagePrefix);
-                        context[PollyContextKeyRetryAttemptNumber] = attemptNumber;
                         var methodName = GetMethodNameFromContext(context);
-                        logger.Warn($"[{methodName}] {nameof(DIGAPIResilienceHelper)} caught timeout exception: '{exception.Message}'. Retrying in {sleepDuration} (attempt {attemptNumber} of {MaxRetries}).");
+                        logger.Warn($"[{methodName}] {nameof(DIGAPIResilienceHelper)} caught exception: '{exception.Message}'. DIG API request timeout was {GetCallTimeoutTextFromContext(context)}. Retrying in {sleepDuration} (attempt {attemptNumber} of {MaxRetries}).");
                     }
                 );
         }
@@ -311,12 +381,14 @@ namespace MyGeotabAPIAdapter.DIGAPI
         /// <summary>
         /// Creates an <see cref="AsyncRetryPolicy"/> that handles DIG token expiry by re-authenticating and retrying.
         /// </summary>
-        static AsyncRetryPolicy CreateAsyncRetryPolicyForTokenExpiry<TException>(DIGExceptionHelper exceptionHelper, Logger logger, Func<Task> reauthenticateAsync) where TException : Exception
+        static AsyncRetryPolicy CreateAsyncRetryPolicyForTokenExpiry<TException>(DIGExceptionHelper exceptionHelper, Logger logger, Func<CancellationToken, Task> reauthenticateAsync) where TException : Exception
         {
             return Policy
                 .Handle<TException>(exception =>
-                    exception.Message.Contains(DIGTokenExpiredExceptionMessage) ||
-                    exception.Message.Contains(DIGTokenInvalidExceptionMessage))
+                    exception is not DIGLoginFailedException &&
+                    !IsMalformedJsonResponse(exception) &&
+                    (exception.Message.Contains(DIGTokenExpiredExceptionMessage) ||
+                    exception.Message.Contains(DIGTokenInvalidExceptionMessage)))
                 .WaitAndRetryAsync(
                     retryCount: MaxReauthenticationRetries,
                     sleepDurationProvider: (retryAttempt) => TimeSpan.FromSeconds(1),
@@ -326,10 +398,16 @@ namespace MyGeotabAPIAdapter.DIGAPI
                         var methodName = GetMethodNameFromContext(context);
                         logger.Warn($"[{methodName}] {nameof(DIGAPIResilienceHelper)} detected DIG token expiry/invalid: '{exception.Message}'. Attempting re-authentication (attempt {attemptNumber} of {MaxReauthenticationRetries}).");
 
+                        var cancellationToken = GetCancellationTokenFromContext(context);
                         try
                         {
-                            await reauthenticateAsync();
+                            await reauthenticateAsync(cancellationToken);
                             logger.Info("DIG re-authentication successful. Retrying original operation.");
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            // Cancelled by the caller (the adapter is stopping), not a failed re-authentication.
+                            throw;
                         }
                         catch (Exception reauthException)
                         {
@@ -338,66 +416,6 @@ namespace MyGeotabAPIAdapter.DIGAPI
                         }
                     }
                 );
-        }
-
-        /// <summary>
-        /// Creates an <see cref="AsyncTimeoutPolicy"/> with dynamic timeout calculation.
-        /// </summary>
-        static AsyncTimeoutPolicy CreateAsyncTimeoutPolicyForDIGAPICalls(int initialTimeoutSeconds)
-        {
-            initialTimeoutSeconds = GetValidatedInitialTimeoutSeconds(initialTimeoutSeconds);
-
-            return Policy.TimeoutAsync(context =>
-            {
-                int attemptNumber = 0;
-                if (context.ContainsKey(PollyContextKeyRetryAttemptNumber))
-                {
-                    attemptNumber = (int)context[PollyContextKeyRetryAttemptNumber];
-                }
-
-                bool isExceptionTimeoutRelated = false;
-                if (context.ContainsKey(PollyContextKeyIsExceptionTimeoutRelated))
-                {
-                    isExceptionTimeoutRelated = (bool)context[PollyContextKeyIsExceptionTimeoutRelated];
-                }
-
-                int timeoutSeconds = isExceptionTimeoutRelated
-                    ? GetRetrySecondsForCurrentAttemptTimedOut(initialTimeoutSeconds, attemptNumber)
-                    : GetRetrySecondsForCurrentAttemptNotTimedOut(attemptNumber);
-
-                var retryAttemptTimeoutTimeSpan = TimeSpan.FromSeconds(timeoutSeconds);
-                context[PollyContextKeyRetryAttemptTimeoutTimeSpan] = retryAttemptTimeoutTimeSpan;
-                return retryAttemptTimeoutTimeSpan;
-            });
-        }
-
-        static int GetRetrySecondsForCurrentAttemptNotTimedOut(int attemptNumber)
-        {
-            const int TimeoutSecondsForAttemptRange1 = 30;
-            const int TimeoutSecondsForAttemptRange2 = 300;
-            int TimeoutSecondsForAttemptRange3 = MaxTimeoutSeconds;
-
-            if (attemptNumber < 1) attemptNumber = 1;
-            if (attemptNumber < 4) return TimeoutSecondsForAttemptRange1;
-            if (attemptNumber < 7) return TimeoutSecondsForAttemptRange2;
-            return TimeoutSecondsForAttemptRange3;
-        }
-
-        static int GetRetrySecondsForCurrentAttemptTimedOut(int initialTimeoutSeconds, int attemptNumber)
-        {
-            if (attemptNumber < 1) attemptNumber = 1;
-            if (initialTimeoutSeconds < MinTimeoutSeconds) initialTimeoutSeconds = MinTimeoutSeconds;
-            if (initialTimeoutSeconds >= MaxTimeoutSeconds) return MaxTimeoutSeconds;
-            int retrySecondsForCurrentAttempt = initialTimeoutSeconds * attemptNumber;
-            if (retrySecondsForCurrentAttempt > MaxTimeoutSeconds) return MaxTimeoutSeconds;
-            return retrySecondsForCurrentAttempt;
-        }
-
-        static int GetValidatedInitialTimeoutSeconds(int initialTimeoutSeconds)
-        {
-            if (initialTimeoutSeconds < MinTimeoutSeconds) return MinTimeoutSeconds;
-            if (initialTimeoutSeconds > MaxTimeoutSeconds) return MaxTimeoutSeconds;
-            return initialTimeoutSeconds;
         }
     }
 }
